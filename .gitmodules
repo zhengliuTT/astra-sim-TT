@@ -19,3 +19,6 @@
 [submodule "extern/network_backend/csg-htsim"]
 	path = extern/network_backend/csg-htsim
 	url = https://github.com/Broadcom/csg-htsim.git
+[submodule "extern/polaris"]
+	path = extern/polaris
+	url = git@github.com:tenstorrent/polaris.git
