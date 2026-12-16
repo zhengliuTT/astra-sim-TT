@@ -1,35 +1,93 @@
+diff --git a/sim/eventlist.cpp b/sim/eventlist.cpp
+index c40410e..16421c3 100755
+--- a/sim/eventlist.cpp
++++ b/sim/eventlist.cpp
+@@ -66,7 +66,11 @@ EventList::doNextEvent()
+ void 
+ EventList::sourceIsPending(EventSource &src, simtime_picosec when) 
+ {
+-    assert(when>=now());
++    // AstraSim / TCP can request a past timestamp under zero-RTT or
++    // floating-point ns->ps conversion; clamp rather than abort.
++    if (when < now()) {
++        when = now();
++    }
+     if (_endtime==0 || when<_endtime)
+         _pendingsources.insert(make_pair(when,&src));
+ }
+diff --git a/sim/queue.cpp b/sim/queue.cpp
+index 4cfc986..f043714 100755
+--- a/sim/queue.cpp
++++ b/sim/queue.cpp
+@@ -10,7 +10,7 @@ simtime_picosec BaseQueue::_update_period = timeFromUs(0.1);
+ // base queue is a generic queue that we can log, but doesn't actually store anything
+ BaseQueue::BaseQueue(linkspeed_bps bitrate, EventList& eventlist, QueueLogger* logger)
+     : EventSource(eventlist, "Queue"), _logger(logger), _bitrate(bitrate), _switch(NULL) {
+-    _ps_per_byte = (simtime_picosec)((pow(10.0, 12.0) * 8) / _bitrate);
++    _ps_per_byte = (pow(10.0, 12.0) * 8) / _bitrate;
+     _window = timeFromUs(30.0);
+     _busy = 0;
+ 
+diff --git a/sim/queue.h b/sim/queue.h
+index 2706bef..36e0bcd 100755
+--- a/sim/queue.h
++++ b/sim/queue.h
+@@ -71,7 +71,9 @@ protected:
+     PacketSink* _next_sink; // used in generic topology for linkage
+     QueueLogger* _logger;
+     linkspeed_bps _bitrate; 
+-    simtime_picosec _ps_per_byte;  // service time, in picoseconds per byte
++    // service time, in picoseconds per byte; fractional so links faster than
++    // 8 Tb/s (under 1 ps per byte) do not truncate to zero serialization time
++    double _ps_per_byte;
+     string _nodename;
+     
+     CircularBuffer<simtime_picosec> _busystart;
 diff --git a/sim/tcp.cpp b/sim/tcp.cpp
-index 45b54d3..664561b 100755
+index 45b54d3..427bcfb 100755
 --- a/sim/tcp.cpp
 +++ b/sim/tcp.cpp
-@@ -185,6 +185,15 @@ TcpSrc::receivePacket(Packet& pkt)
+@@ -27,9 +27,11 @@ TcpSrc::TcpSrc(TcpLogger* logger, TrafficLogger* pktlogger,
+     _app_limited = -1;
+     _established = false;
+     _effcwnd = 0;
+-    _cwnd = 10*_mss;
++    static const uint64_t init_cwnd_pkts = getenv("HTSIM_TCP_INIT_CWND_PKTS") ? atoll(getenv("HTSIM_TCP_INIT_CWND_PKTS")) : 10;
++    _cwnd = init_cwnd_pkts*_mss;
+ 
+-    _ssthresh = 100*_mss;
++    static const uint64_t ssthresh_pkts = getenv("HTSIM_TCP_SSTHRESH_PKTS") ? atoll(getenv("HTSIM_TCP_SSTHRESH_PKTS")) : 100;
++    _ssthresh = (uint32_t)std::min<uint64_t>(ssthresh_pkts * _mss, 0xffffffffULL);
+     //_ssthresh = 0xffffffff;
+ 
+ #ifdef MODEL_RECEIVE_WINDOW
+@@ -184,7 +186,14 @@ TcpSrc::receivePacket(Packet& pkt)
+         _rto = timeFromSec(.25);
  
      if (seqno >= _flow_size){
-         cout << "Flow " << nodename() << " finished at " << timeAsMs(eventlist().now()) << endl;        
-+        // AstraSim entry point
-+        // Use IDs memorized at point of adding the flow, as well as unique src tag for the transition
-+        if (astrasim_flow_finish_send_cb) {
+-        cout << "Flow " << nodename() << " finished at " << timeAsMs(eventlist().now()) << endl;        
++        // AstraSim entry point — notify once (later ACKs must not re-fire).
++        if (astrasim_flow_finish_send_cb && !_astrasim_send_notified) {
++            _astrasim_send_notified = true;
 +            int tag = _flow.flow_id();
 +            int src_id = _debug_srcid;
 +            int dst_id = _debug_dstid;
-+            std::cout << "Finish sending flow " << tag << " from " << src_id << " to " << dst_id << std::endl;
 +            astrasim_flow_finish_send_cb(src_id, dst_id, _flow_size, tag);
 +        }
      }
    
      if (seqno > _last_acked) { // a brand new ack
-@@ -681,6 +690,17 @@ TcpSink::receivePacket(Packet& pkt) {
+@@ -681,6 +690,16 @@ TcpSink::receivePacket(Packet& pkt) {
              }
          }
      }
 +
-+    // AstraSim entry point
-+    // Use IDs memorized at point of adding the flow, as well as unique src tag for the transition
-+    if (_cumulative_ack >= _src->_flow_size && astrasim_flow_finish_recv_cb) {
++    // AstraSim entry point — notify once.
++    if (_cumulative_ack >= _src->_flow_size && astrasim_flow_finish_recv_cb && !_astrasim_recv_notified) {
++        _astrasim_recv_notified = true;
 +        int tag = _src->getFlowId();
 +        int src_id = _debug_srcid;
 +        int dst_id = _debug_dstid;
-+        std::cout << "Finish receiving flow " << tag << " from " << src_id << " to " << dst_id << std::endl;
 +        astrasim_flow_finish_recv_cb(src_id, dst_id, _src->_flow_size, tag);
 +    }
 +
@@ -37,7 +95,7 @@ index 45b54d3..664561b 100755
  }
  
 diff --git a/sim/tcp.h b/sim/tcp.h
-index 127bbdb..3c97422 100755
+index 127bbdb..c6c595b 100755
 --- a/sim/tcp.h
 +++ b/sim/tcp.h
 @@ -44,10 +44,9 @@ public:
@@ -52,7 +110,7 @@ index 127bbdb..3c97422 100755
      void set_ssthresh(uint64_t s){_ssthresh = s;}
      void set_cwnd(uint64_t s){_cwnd = s;}
      void set_dst(int d){_dst=d;}
-@@ -137,6 +136,12 @@ private:
+@@ -137,6 +136,13 @@ private:
      //void clearWhen(TcpAck::seq_t from, TcpAck::seq_t to);
      //void showWhen (int from, int to);
      string _nodename;
@@ -62,10 +120,11 @@ index 127bbdb..3c97422 100755
 +        void (*astrasim_flow_finish_send_cb)(int, int, int, int) = nullptr;
 +        int _debug_srcid = -1;
 +        int _debug_dstid = -1;
++        bool _astrasim_send_notified = false;
  };
  
  class TcpSink : public PacketSink, public DataReceiver {
-@@ -180,6 +185,12 @@ private:
+@@ -180,6 +186,13 @@ private:
      void send_ack(simtime_picosec ts,bool marked);
  
      string _nodename;
@@ -75,6 +134,1436 @@ index 127bbdb..3c97422 100755
 +    void (*astrasim_flow_finish_recv_cb)(int, int, int, int) = nullptr;
 +    int _debug_srcid = -1;
 +    int _debug_dstid = -1;
++    bool _astrasim_recv_notified = false;
  };
  
  class TcpRtxTimerScanner : public EventSource {
+diff --git a/sim/tcppacket.h b/sim/tcppacket.h
+index b86d31b..9ac3bb3 100755
+--- a/sim/tcppacket.h
++++ b/sim/tcppacket.h
+@@ -43,6 +43,7 @@ public:
+     virtual ~TcpPacket(){}
+     inline seq_t seqno() const {return _seqno;}
+     inline seq_t data_seqno() const {return _data_seqno;}
++    inline bool syn() const {return _syn;}
+     inline simtime_picosec ts() const {return _ts;}
+     inline void set_ts(simtime_picosec ts) {_ts = ts;}
+     virtual PktPriority priority() const {return Packet::PRIO_LO;}
+diff --git a/sim/datacenter/torus_topology.h b/sim/datacenter/torus_topology.h
+new file mode 100644
+index 0000000..a1be6e4
+--- /dev/null
++++ b/sim/datacenter/torus_topology.h
+@@ -0,0 +1,266 @@
++// -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
++#ifndef TORUS_TOPOLOGY_H
++#define TORUS_TOPOLOGY_H
++
++// A k-ary n-dimensional torus with source routing, for the ASTRA-sim HTSim
++// backend. Each directed physical link (neighbour hop, with wrap-around) is one
++// Queue + Pipe, shared by every route that traverses it so contention is modelled
++// correctly. Routing is dimension-ordered, taking the shorter way around each ring.
++//
++// Node numbering is mixed-radix with dim 0 as the fastest-varying index:
++//   rank = sum_i coord[i] * stride[i],  stride[0]=1, stride[i]=prod(dims[0..i-1]).
++// This matches ASTRA logical dims [d0,d1,...] (dim0 offset 1), so a TP ring over
++// contiguous ranks maps to nearest-neighbour hops along dim 0.
++//
++// Optional fully connected groups (fc_group = G > 1): every aligned block of G
++// consecutive ranks [kG, kG+G) also gets a direct link between each pair, at the
++// torus link speed and hop latency. Traffic between two ranks of the same block
++// takes that single link; everything else keeps dimension-ordered torus routing.
++// A pair that is already a torus neighbour shares the one physical link.
++
++#include <cstdint>
++#include <iosfwd>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "config.h"
++#include "eventlist.h"
++#include "loggers.h"
++#include "network.h"
++#include "topology.h"
++
++class Pipe;
++class BaseQueue;
++class Logfile;
++class TrafficQueue;
++
++// Links between different aligned blocks of `tray` consecutive ranks get
++// `latency` instead of the topology's hop latency (tray = 0 disables). Must be
++// set before any route is requested; applies to every topology in this file.
++void set_inter_tray_latency(uint32_t tray, simtime_picosec latency);
++
++class TorusTopology : public Topology {
++public:
++    TorusTopology(const std::vector<uint32_t>& dims,
++                  linkspeed_bps linkspeed,
++                  mem_b queuesize,
++                  simtime_picosec hop_latency,
++                  EventList* eventlist,
++                  Logfile* logfile = nullptr,
++                  uint32_t fc_group = 0);
++
++    virtual std::vector<const Route*>* get_bidir_paths(uint32_t src,
++                                                       uint32_t dest,
++                                                       bool reverse) override;
++    virtual std::vector<uint32_t>* get_neighbours(uint32_t src) override;
++    virtual uint32_t no_of_nodes() const override { return _no_of_nodes; }
++    virtual void add_switch_loggers(Logfile&, simtime_picosec) override {}
++
++private:
++    struct Link {
++        BaseQueue* queue;
++        Pipe* pipe;
++    };
++
++    Link& link(uint32_t a, uint32_t b);
++    std::vector<uint32_t> coord_of(uint32_t node) const;
++    uint32_t rank_of(const std::vector<uint32_t>& coord) const;
++
++    std::vector<uint32_t> _dims;
++    std::vector<uint32_t> _stride;
++    uint32_t _no_of_nodes;
++    linkspeed_bps _linkspeed;
++    mem_b _queuesize;
++    simtime_picosec _hop_latency;
++    EventList* _eventlist;
++    Logfile* _logfile;
++    uint32_t _fc_group;
++    std::unordered_map<uint64_t, Link> _links;
++};
++
++// Groups of G consecutive ranks, each group fully connected (K_G), and the
++// groups joined by same-position links. `wrap` selects a ring; otherwise the
++// first and last groups are not connected and the result is a chain.
++// Every link is one Queue + Pipe per direction at the given speed/latency.
++class GroupChainTopology : public Topology {
++public:
++    GroupChainTopology(uint32_t n_nodes,
++                       uint32_t group,
++                       linkspeed_bps intra_linkspeed,
++                       linkspeed_bps inter_linkspeed,
++                       linkspeed_bps inter_alt_linkspeed,
++                       mem_b queuesize,
++                       simtime_picosec hop_latency,
++                       EventList* eventlist,
++                       Logfile* logfile = nullptr,
++                       bool wrap = false,
++                       bool bh_k4_constrained = false,
++                       uint32_t groups_per_galaxy = 0);
++
++    virtual std::vector<const Route*>* get_bidir_paths(uint32_t src,
++                                                       uint32_t dest,
++                                                       bool reverse) override;
++    virtual std::vector<uint32_t>* get_neighbours(uint32_t src) override;
++    virtual uint32_t no_of_nodes() const override { return _no_of_nodes; }
++    virtual void add_switch_loggers(Logfile&, simtime_picosec) override {}
++    void dump_link_traffic(std::ostream& out) const;
++    void enable_link_pcap(const std::string& path, uint64_t max_records = 0);
++    // Split equal-length group paths (the opposite group of an even ring) by
++    // source-group parity instead of always going forward.
++    void set_balance_ties(bool on) { _balance_ties = on; }
++    // Replace the all-lane Q(last)->Q0 Galaxy chain with one chassis link per
++    // side SiP (positions in side_mask): the first half of a Galaxy's groups
++    // faces the previous Galaxy, the second half the next one, and group
++    // (G-1-t) of Galaxy g meets group t of Galaxy g+1. Side SiPs give up
++    // inter-group lanes for it, so their ring links run at side_inter /
++    // side_inter_alt instead of the common inter rates. Call before routing.
++    void set_chassis(linkspeed_bps chassis, uint32_t side_mask,
++                     linkspeed_bps side_inter, linkspeed_bps side_inter_alt);
++    // Galaxies fully connected instead of chained: every SiP owns one chassis
++    // link (at the set_chassis rate) to the same-position SiP (same group
++    // index inside the Galaxy, same lane) of every other Galaxy. Inter-Galaxy
++    // routes take that link first, then route inside the destination Galaxy.
++    // Requires set_chassis with a full side mask.
++    void set_galaxy_all_to_all(bool on) { _galaxy_a2a = on; }
++    // Galaxy all-to-all with a tray offset: SiP (galaxy g, tray t, lane l)
++    // owns its chassis link to (g', (t + shift) mod trays, l) instead of the
++    // same-position SiP. shift = trays / 2 keeps the wiring symmetric (the
++    // same link serves both directions), which is what a disaggregated
++    // attention-tray <-> expert-tray layout wants. Requires 2 * shift ==
++    // trays (or 0).
++    void set_galaxy_a2a_shift(uint32_t shift) { _galaxy_a2a_shift = shift; }
++
++private:
++    struct Link {
++        TrafficQueue* queue;
++        Pipe* pipe;
++    };
++    Link& link(uint32_t a, uint32_t b);
++    std::vector<uint32_t> group_neighbours(uint32_t group_id) const;
++    bool is_side(uint32_t node) const {
++        return (_side_mask >> (node % _group)) & 1u;
++    }
++    // Chassis peer of a side node in Galaxy galaxy(node) + dir (dir = +-1).
++    uint32_t chassis_peer(uint32_t node, int dir) const;
++    void route_local(uint32_t& cur, uint32_t dest,
++                     std::vector<std::pair<uint32_t, uint32_t>>& hops);
++
++    uint32_t _no_of_nodes;
++    uint32_t _group;
++    linkspeed_bps _intra_linkspeed;
++    linkspeed_bps _inter_linkspeed;
++    linkspeed_bps _inter_alt_linkspeed;
++    mem_b _queuesize;
++    simtime_picosec _hop_latency;
++    EventList* _eventlist;
++    Logfile* _logfile;
++    bool _wrap;
++    bool _bh_k4_constrained;
++    uint32_t _groups_per_galaxy;
++    bool _balance_ties = false;
++    linkspeed_bps _chassis_linkspeed = 0;
++    uint32_t _side_mask = 0;
++    linkspeed_bps _side_inter_linkspeed = 0;
++    linkspeed_bps _side_inter_alt_linkspeed = 0;
++    bool _galaxy_a2a = false;
++    uint32_t _galaxy_a2a_shift = 0;
++    std::unordered_map<uint64_t, Link> _links;
++};
++
++// rows x cols grid of trays, `tray` SiPs each (rank = sip + tray * tray_id,
++// tray_id = c + cols * r). Inside a tray the SiPs are fully connected.
++// Trays are fully connected along each grid row (K_cols) and each grid
++// column (K_rows): the tray pairs of a row (column) split into cols - 1
++// (rows - 1) perfect matchings (round-robin 1-factorisation), and matching m
++// is carried by the SiP positions that own port "r<m>" ("c<m>"), wired SiP i
++// <-> SiP i in both trays. Owners: one ';'-separated entry per SiP position,
++// each a ','-separated list of port tags, e.g. "c0,c1,r0;c2,r1;...".
++// Routing (one route per SiP pair): column hop then row hop, or the reverse,
++// by the parity of (src SiP + dst SiP + src tray + dst tray). Each tray hop
++// leaves from the current SiP if it owns a port of that matching, else from
++// an owner that also serves the next hop (or is the destination), else from
++// owners[(src SiP + dst SiP) % n_owners].
++class TrayGridTopology : public Topology {
++public:
++    TrayGridTopology(uint32_t rows, uint32_t cols, uint32_t tray,
++                     const std::string& owners,
++                     linkspeed_bps intra_linkspeed,
++                     linkspeed_bps port_linkspeed,
++                     mem_b queuesize,
++                     simtime_picosec hop_latency,
++                     EventList* eventlist);
++
++    virtual std::vector<const Route*>* get_bidir_paths(uint32_t src,
++                                                       uint32_t dest,
++                                                       bool reverse) override;
++    virtual std::vector<uint32_t>* get_neighbours(uint32_t src) override;
++    virtual uint32_t no_of_nodes() const override { return _no_of_nodes; }
++    virtual void add_switch_loggers(Logfile&, simtime_picosec) override {}
++    void dump_link_traffic(std::ostream& out) const;
++
++private:
++    struct Link {
++        TrafficQueue* queue;
++        Pipe* pipe;
++    };
++    Link& link(uint32_t a, uint32_t b);
++    // Matching index of the pair (a, b) in the round-robin 1-factorisation of K_n.
++    static uint32_t matching(uint32_t n, uint32_t a, uint32_t b);
++    // Matching partner of a in matching m of K_n.
++    static uint32_t partner(uint32_t n, uint32_t m, uint32_t a);
++    const std::vector<uint32_t>& hop_owners(uint32_t ta, uint32_t tb) const;
++
++    uint32_t _rows, _cols, _tray, _no_of_nodes;
++    std::vector<std::vector<uint32_t>> _col_owners;  // [matching] -> SiP positions
++    std::vector<std::vector<uint32_t>> _row_owners;
++    linkspeed_bps _intra_linkspeed;
++    linkspeed_bps _port_linkspeed;
++    mem_b _queuesize;
++    simtime_picosec _hop_latency;
++    EventList* _eventlist;
++    std::unordered_map<uint64_t, Link> _links;
++};
++
++// Fabric given as files. link_file: one directed link per line, "src dst
++// gbps" (parallel lines between the same pair add up). route_file: one route
++// An optional fourth link column overrides the link latency in ns. Node ids at
++// or above n_nodes are switch-only nodes (no rank attached). route_file: one route
++// per line, "src dst n0 n1 ... nk" with n0 = src, nk = dst, each hop a link
++// of link_file. Pairs without a route take a BFS shortest path. The reverse
++// (ACK) path retraces the forward route.
++class ExplicitTopology : public Topology {
++public:
++    ExplicitTopology(uint32_t n_nodes, const std::string& link_file,
++                     const std::string& route_file, mem_b queuesize,
++                     simtime_picosec hop_latency, EventList* eventlist);
++
++    virtual std::vector<const Route*>* get_bidir_paths(uint32_t src,
++                                                       uint32_t dest,
++                                                       bool reverse) override;
++    virtual std::vector<uint32_t>* get_neighbours(uint32_t src) override;
++    virtual uint32_t no_of_nodes() const override { return _no_of_nodes; }
++    virtual void add_switch_loggers(Logfile&, simtime_picosec) override {}
++    void dump_link_traffic(std::ostream& out) const;
++
++private:
++    struct Link {
++        TrafficQueue* queue;
++        Pipe* pipe;
++    };
++    Link& link(uint32_t a, uint32_t b);
++    std::vector<uint32_t> bfs_path(uint32_t src, uint32_t dest) const;
++
++    uint32_t _no_of_nodes;  // endpoints (ranks)
++    uint32_t _n_total;      // endpoints plus switch-only nodes
++    mem_b _queuesize;
++    simtime_picosec _hop_latency;
++    EventList* _eventlist;
++    std::unordered_map<uint64_t, double> _gbps;
++    std::unordered_map<uint64_t, double> _lat_ns;
++    std::vector<std::vector<uint32_t>> _adj;
++    std::unordered_map<uint64_t, std::vector<uint32_t>> _routes;
++    std::unordered_map<uint64_t, Link> _links;
++};
++
++#endif
+diff --git a/sim/datacenter/torus_topology.cpp b/sim/datacenter/torus_topology.cpp
+new file mode 100644
+index 0000000..0b2e35c
+--- /dev/null
++++ b/sim/datacenter/torus_topology.cpp
+@@ -0,0 +1,1139 @@
++// -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
++#include "torus_topology.h"
++
++#include <algorithm>
++#include <cassert>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <queue>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include "pipe.h"
++#include "queue.h"
++#include "route.h"
++#include "tcppacket.h"
++
++using namespace std;
++
++static string ntoa(uint32_t n) { return to_string(n); }
++
++static uint32_t g_inter_tray = 0;
++static simtime_picosec g_inter_tray_latency = 0;
++
++void set_inter_tray_latency(uint32_t tray, simtime_picosec latency) {
++    g_inter_tray = tray;
++    g_inter_tray_latency = latency;
++}
++
++static simtime_picosec link_latency(uint32_t a, uint32_t b, simtime_picosec hop) {
++    return g_inter_tray && a / g_inter_tray != b / g_inter_tray ? g_inter_tray_latency : hop;
++}
++
++class LinkPcapWriter {
++public:
++    LinkPcapWriter(const std::string& path, uint64_t max_records)
++        : _out(path, std::ios::binary), _max_records(max_records) {
++        if (!_out) {
++            throw std::runtime_error("cannot open link PCAP: " + path);
++        }
++        // Classic PCAP, little-endian, microsecond timestamps, Ethernet.
++        write_le32(0xa1b2c3d4);
++        write_le16(2);
++        write_le16(4);
++        write_le32(0);
++        write_le32(0);
++        write_le32(65535);
++        write_le32(1);
++    }
++
++    void write(uint32_t src, uint32_t dst, const Packet& pkt,
++               simtime_picosec timestamp) {
++        if (_max_records && _records >= _max_records) return;
++
++        uint32_t seq = 0;
++        uint32_t ack = 0;
++        uint8_t tcp_flags = 0;
++        uint32_t payload_len = 0;
++        if (pkt.type() == TCP) {
++            const auto& tcp = static_cast<const TcpPacket&>(pkt);
++            seq = static_cast<uint32_t>(tcp.seqno());
++            tcp_flags = tcp.syn() ? 0x02 : 0x08;  // SYN or PSH
++            // HTSim's TcpPacket size is MSS payload bytes (sequence numbers
++            // advance by this amount); unlike TcpAck::ACKSIZE it excludes the
++            // protocol headers.
++            if (!tcp.syn()) payload_len = pkt.size();
++        } else if (pkt.type() == TCPACK) {
++            const auto& tcp_ack = static_cast<const TcpAck&>(pkt);
++            seq = static_cast<uint32_t>(tcp_ack.seqno());
++            ack = static_cast<uint32_t>(tcp_ack.ackno());
++            tcp_flags = ack == 1 ? 0x12 : 0x10;  // SYN+ACK or ACK
++        }
++
++        const uint32_t ip_len = 40 + payload_len;
++        // Ethernet minimum frame size without the four-byte FCS is 60 bytes.
++        const uint32_t wire_len = std::max<uint32_t>(60, 14 + ip_len);
++        const uint32_t cap_len = std::min<uint32_t>(wire_len, 65535);
++        std::vector<uint8_t> frame(cap_len, 0);
++
++        // Synthetic Ethernet addresses identify the physical link endpoints.
++        frame[0] = 0x02;
++        frame[4] = static_cast<uint8_t>(dst >> 8);
++        frame[5] = static_cast<uint8_t>(dst);
++        frame[6] = 0x02;
++        frame[10] = static_cast<uint8_t>(src >> 8);
++        frame[11] = static_cast<uint8_t>(src);
++        frame[12] = 0x08;
++        frame[13] = 0x00;
++
++        frame[14] = 0x45;
++        frame[16] = static_cast<uint8_t>(ip_len >> 8);
++        frame[17] = static_cast<uint8_t>(ip_len);
++        frame[18] = static_cast<uint8_t>(pkt.id() >> 8);
++        frame[19] = static_cast<uint8_t>(pkt.id());
++        frame[22] = 64;
++        frame[23] = 6;  // TCP
++        frame[26] = 10;
++        frame[27] = static_cast<uint8_t>(src >> 8);
++        frame[28] = static_cast<uint8_t>(src);
++        frame[29] = 1;
++        frame[30] = 10;
++        frame[31] = static_cast<uint8_t>(dst >> 8);
++        frame[32] = static_cast<uint8_t>(dst);
++        frame[33] = 1;
++        const uint16_t checksum = ipv4_checksum(frame.data() + 14, 20);
++        frame[24] = static_cast<uint8_t>(checksum >> 8);
++        frame[25] = static_cast<uint8_t>(checksum);
++
++        const uint16_t src_port =
++            static_cast<uint16_t>(10000 + pkt.flow_id() % 50000);
++        const uint16_t dst_port = static_cast<uint16_t>(20000 + dst % 40000);
++        frame[34] = static_cast<uint8_t>(src_port >> 8);
++        frame[35] = static_cast<uint8_t>(src_port);
++        frame[36] = static_cast<uint8_t>(dst_port >> 8);
++        frame[37] = static_cast<uint8_t>(dst_port);
++        put_be32(frame, 38, seq);
++        put_be32(frame, 42, ack);
++        frame[46] = 0x50;  // TCP data offset = 5 words
++        frame[47] = tcp_flags;
++        frame[48] = 0xff;
++        frame[49] = 0xff;
++        const uint16_t tcp_sum = tcp_checksum(frame, ip_len - 20);
++        frame[50] = static_cast<uint8_t>(tcp_sum >> 8);
++        frame[51] = static_cast<uint8_t>(tcp_sum);
++
++        const uint64_t ps = static_cast<uint64_t>(timestamp);
++        write_le32(static_cast<uint32_t>(ps / 1000000000000ULL));
++        write_le32(static_cast<uint32_t>(
++            (ps % 1000000000000ULL) / 1000000ULL));
++        write_le32(cap_len);
++        write_le32(wire_len);
++        _out.write(reinterpret_cast<const char*>(frame.data()), frame.size());
++        ++_records;
++    }
++
++    void flush() { _out.flush(); }
++
++private:
++    static uint16_t ipv4_checksum(const uint8_t* data, size_t size) {
++        uint32_t sum = 0;
++        for (size_t i = 0; i + 1 < size; i += 2) {
++            sum += (static_cast<uint16_t>(data[i]) << 8) | data[i + 1];
++        }
++        while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
++        return static_cast<uint16_t>(~sum);
++    }
++
++    static uint16_t tcp_checksum(const std::vector<uint8_t>& frame,
++                                 uint16_t tcp_len) {
++        uint32_t sum = 0;
++        auto add_word = [&sum](uint16_t word) {
++            sum += word;
++            while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
++        };
++        for (size_t i = 26; i < 34; i += 2) {
++            add_word((static_cast<uint16_t>(frame[i]) << 8) | frame[i + 1]);
++        }
++        add_word(6);
++        add_word(tcp_len);
++        for (size_t i = 34; i < 34 + tcp_len; i += 2) {
++            uint16_t word = static_cast<uint16_t>(frame[i]) << 8;
++            if (i + 1 < 34 + tcp_len) word |= frame[i + 1];
++            add_word(word);
++        }
++        return static_cast<uint16_t>(~sum);
++    }
++
++    static void put_be32(std::vector<uint8_t>& out, size_t offset,
++                         uint32_t value) {
++        if (offset + 4 > out.size()) return;
++        out[offset] = static_cast<uint8_t>(value >> 24);
++        out[offset + 1] = static_cast<uint8_t>(value >> 16);
++        out[offset + 2] = static_cast<uint8_t>(value >> 8);
++        out[offset + 3] = static_cast<uint8_t>(value);
++    }
++
++    void write_le16(uint16_t value) {
++        const uint8_t bytes[] = {
++            static_cast<uint8_t>(value),
++            static_cast<uint8_t>(value >> 8),
++        };
++        _out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
++    }
++
++    void write_le32(uint32_t value) {
++        const uint8_t bytes[] = {
++            static_cast<uint8_t>(value),
++            static_cast<uint8_t>(value >> 8),
++            static_cast<uint8_t>(value >> 16),
++            static_cast<uint8_t>(value >> 24),
++        };
++        _out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
++    }
++
++    std::ofstream _out;
++    uint64_t _max_records;
++    uint64_t _records = 0;
++};
++
++static std::unique_ptr<LinkPcapWriter> link_pcap_writer;
++
++// FIFO link queue with packet-level traffic accounting. The one-microsecond
++// bins track actual serialized busy time, so peak utilization is bounded by
++// 100% and includes retransmitted packets while excluding dropped packets.
++class TrafficQueue : public Queue {
++public:
++    TrafficQueue(linkspeed_bps bitrate, mem_b maxsize, EventList& eventlist,
++                 QueueLogger* logger, uint32_t src, uint32_t dst)
++        : Queue(bitrate, maxsize, eventlist, logger), _src(src), _dst(dst) {}
++
++    uint64_t total_bytes() const { return _total_bytes; }
++    double peak_util_pct() const {
++        return _bin_width ? 100.0 * static_cast<double>(_peak_busy) /
++                                static_cast<double>(_bin_width)
++                          : 0.0;
++    }
++    simtime_picosec first_service() const { return _first_service; }
++    simtime_picosec last_service() const { return _last_service; }
++
++protected:
++    void completeService() override {
++        assert(!_enqueued.empty());
++        Packet* pkt = _enqueued.back();
++        const simtime_picosec end = eventlist().now();
++        const simtime_picosec duration = drainTime(pkt);
++        const simtime_picosec begin = end - duration;
++        if (!_seen) {
++            _first_service = begin;
++            _seen = true;
++        }
++        _last_service = end;
++        _total_bytes += pkt->size();
++        if (link_pcap_writer) {
++            link_pcap_writer->write(_src, _dst, *pkt, end);
++        }
++
++        simtime_picosec at = begin;
++        while (at < end) {
++            const uint64_t bin = at / _bin_width;
++            const simtime_picosec bin_end = (bin + 1) * _bin_width;
++            const simtime_picosec until = std::min(end, bin_end);
++            simtime_picosec& busy = _busy_by_bin[bin];
++            busy += until - at;
++            _peak_busy = std::max(_peak_busy, busy);
++            at = until;
++        }
++        Queue::completeService();
++    }
++
++private:
++    const simtime_picosec _bin_width = timeFromUs(1.0);
++    uint64_t _total_bytes = 0;
++    simtime_picosec _peak_busy = 0;
++    simtime_picosec _first_service = 0;
++    simtime_picosec _last_service = 0;
++    bool _seen = false;
++    std::map<uint64_t, simtime_picosec> _busy_by_bin;
++    uint32_t _src;
++    uint32_t _dst;
++};
++
++TorusTopology::TorusTopology(const vector<uint32_t>& dims,
++                             linkspeed_bps linkspeed,
++                             mem_b queuesize,
++                             simtime_picosec hop_latency,
++                             EventList* eventlist,
++                             Logfile* logfile,
++                             uint32_t fc_group)
++    : _dims(dims),
++      _linkspeed(linkspeed),
++      _queuesize(queuesize),
++      _hop_latency(hop_latency),
++      _eventlist(eventlist),
++      _logfile(logfile),
++      _fc_group(fc_group) {
++    assert(!_dims.empty());
++    _stride.resize(_dims.size());
++    uint32_t s = 1;
++    for (size_t i = 0; i < _dims.size(); i++) {
++        _stride[i] = s;
++        s *= _dims[i];
++    }
++    _no_of_nodes = s;
++
++    cout << "Torus topology with " << _no_of_nodes << " nodes, dims [";
++    for (size_t i = 0; i < _dims.size(); i++) {
++        cout << _dims[i] << (i + 1 < _dims.size() ? "," : "");
++    }
++    cout << "], link " << speedAsGbps(_linkspeed) << " Gbps, hop "
++         << timeAsNs(_hop_latency) << " ns, qsize " << _queuesize << " B" << endl;
++}
++
++vector<uint32_t> TorusTopology::coord_of(uint32_t node) const {
++    vector<uint32_t> c(_dims.size());
++    for (size_t i = 0; i < _dims.size(); i++) {
++        c[i] = (node / _stride[i]) % _dims[i];
++    }
++    return c;
++}
++
++uint32_t TorusTopology::rank_of(const vector<uint32_t>& coord) const {
++    uint32_t n = 0;
++    for (size_t i = 0; i < _dims.size(); i++) {
++        n += coord[i] * _stride[i];
++    }
++    return n;
++}
++
++// Lazily create the directed link a->b (a and b must be torus neighbours).
++TorusTopology::Link& TorusTopology::link(uint32_t a, uint32_t b) {
++    uint64_t key = (uint64_t)a * _no_of_nodes + b;
++    auto it = _links.find(key);
++    if (it != _links.end()) {
++        return it->second;
++    }
++    Queue* q = new Queue(_linkspeed, _queuesize, *_eventlist, nullptr);
++    q->forceName("torusQ_" + ntoa(a) + "_" + ntoa(b));
++    Pipe* p = new Pipe(link_latency(a, b, _hop_latency), *_eventlist);
++    p->forceName("torusP_" + ntoa(a) + "_" + ntoa(b));
++    q->setNext(p);
++    Link l{q, p};
++    auto res = _links.emplace(key, l);
++    return res.first->second;
++}
++
++vector<const Route*>* TorusTopology::get_bidir_paths(uint32_t src,
++                                                     uint32_t dest,
++                                                     bool reverse) {
++    auto* paths = new vector<const Route*>();
++    Route* routeout = new Route();
++    Route* routeback = reverse ? new Route() : nullptr;
++
++    // Dimension-ordered minimal routing; collect the hop (u,v) sequence.
++    vector<pair<uint32_t, uint32_t>> hops;
++    vector<uint32_t> cur = coord_of(src);
++    const vector<uint32_t> dst = coord_of(dest);
++    // Inside a fully connected group the pair has its own link.
++    const bool same_group = _fc_group > 1 && src != dest && src / _fc_group == dest / _fc_group;
++    if (same_group) {
++        hops.emplace_back(src, dest);
++    }
++    for (size_t d = 0; !same_group && d < _dims.size(); d++) {
++        uint32_t size = _dims[d];
++        if (size <= 1 || cur[d] == dst[d]) {
++            continue;
++        }
++        uint32_t fwd = (dst[d] + size - cur[d]) % size;  // steps going +1
++        uint32_t bwd = size - fwd;                        // steps going -1
++        int step = (fwd <= bwd) ? +1 : -1;
++        uint32_t nsteps = (fwd <= bwd) ? fwd : bwd;
++        for (uint32_t k = 0; k < nsteps; k++) {
++            uint32_t u = rank_of(cur);
++            cur[d] = (uint32_t)((cur[d] + size + step) % size);
++            uint32_t v = rank_of(cur);
++            hops.emplace_back(u, v);
++        }
++    }
++
++    for (auto& h : hops) {
++        Link& l = link(h.first, h.second);
++        routeout->push_back(l.queue);
++        routeout->push_back(l.pipe);
++    }
++    if (reverse) {
++        for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
++            Link& l = link(it->second, it->first);
++            routeback->push_back(l.queue);
++            routeback->push_back(l.pipe);
++        }
++        routeout->set_reverse(routeback);
++        routeback->set_reverse(routeout);
++    }
++
++    paths->push_back(routeout);
++    return paths;
++}
++
++vector<uint32_t>* TorusTopology::get_neighbours(uint32_t src) {
++    auto* n = new vector<uint32_t>();
++    vector<uint32_t> c = coord_of(src);
++    for (size_t d = 0; d < _dims.size(); d++) {
++        uint32_t size = _dims[d];
++        if (size <= 1) {
++            continue;
++        }
++        vector<uint32_t> up = c, down = c;
++        up[d] = (c[d] + 1) % size;
++        down[d] = (c[d] + size - 1) % size;
++        n->push_back(rank_of(up));
++        if (size > 2) {
++            n->push_back(rank_of(down));
++        }
++    }
++    if (_fc_group > 1) {
++        uint32_t base = src - src % _fc_group;
++        for (uint32_t r = base; r < base + _fc_group; r++) {
++            bool seen = r == src;
++            for (uint32_t x : *n) seen = seen || x == r;
++            if (!seen) n->push_back(r);
++        }
++    }
++    return n;
++}
++
++// ---------------------------------------------------------------------------
++// GroupChainTopology
++// ---------------------------------------------------------------------------
++
++GroupChainTopology::GroupChainTopology(uint32_t n_nodes,
++                                       uint32_t group,
++                                       linkspeed_bps intra_linkspeed,
++                                       linkspeed_bps inter_linkspeed,
++                                       linkspeed_bps inter_alt_linkspeed,
++                                       mem_b queuesize,
++                                       simtime_picosec hop_latency,
++                                       EventList* eventlist,
++                                       Logfile* logfile,
++                                       bool wrap,
++                                       bool bh_k4_constrained,
++                                       uint32_t groups_per_galaxy)
++    : _no_of_nodes(n_nodes),
++      _group(group),
++      _intra_linkspeed(intra_linkspeed),
++      _inter_linkspeed(inter_linkspeed),
++      _inter_alt_linkspeed(inter_alt_linkspeed),
++      _queuesize(queuesize),
++      _hop_latency(hop_latency),
++      _eventlist(eventlist),
++      _logfile(logfile),
++      _wrap(wrap),
++      _bh_k4_constrained(bh_k4_constrained),
++      _groups_per_galaxy(groups_per_galaxy) {
++    assert(_group > 1 && _no_of_nodes % _group == 0);
++    assert(!_bh_k4_constrained || _group == 4);
++    assert(_groups_per_galaxy == 0 ||
++           ((_no_of_nodes / _group) % _groups_per_galaxy == 0 && _wrap));
++    cout << "GroupChain topology with " << _no_of_nodes << " nodes: K" << _group
++         << " groups x " << (_no_of_nodes / _group) << " in a same-position "
++         << (_wrap ? "ring" : "chain") << ", intra link "
++         << speedAsGbps(_intra_linkspeed) << " Gbps, inter link "
++         << speedAsGbps(_inter_linkspeed) << " Gbps"
++         << (_inter_alt_linkspeed
++                 ? " / " + to_string(speedAsGbps(_inter_alt_linkspeed)) +
++                       " Gbps alternating"
++                 : "")
++         << ", hop " << timeAsNs(_hop_latency)
++         << " ns, qsize " << _queuesize << " B"
++         << (_bh_k4_constrained ? ", BH K4 chassis mask" : "")
++         << (_groups_per_galaxy
++                 ? ", segmented into " + ntoa(_groups_per_galaxy) +
++                       "-group Galaxy rings with chain links between Galaxies"
++                 : "")
++         << endl;
++}
++
++vector<uint32_t> GroupChainTopology::group_neighbours(uint32_t group_id) const {
++    const uint32_t n_groups = _no_of_nodes / _group;
++    vector<uint32_t> result;
++    if (_groups_per_galaxy == 0) {
++        if (_wrap) {
++            result.push_back((group_id + 1) % n_groups);
++            if (n_groups > 2) {
++                result.push_back((group_id + n_groups - 1) % n_groups);
++            }
++        } else {
++            if (group_id + 1 < n_groups) result.push_back(group_id + 1);
++            if (group_id > 0) result.push_back(group_id - 1);
++        }
++        return result;
++    }
++
++    const uint32_t local = group_id % _groups_per_galaxy;
++    const uint32_t base = group_id - local;
++    result.push_back(base + (local + 1) % _groups_per_galaxy);
++    if (_groups_per_galaxy > 2) {
++        result.push_back(base + (local + _groups_per_galaxy - 1) %
++                                    _groups_per_galaxy);
++    }
++    // Adjacent Galaxies are cabled Q(last) -> Q0. The internal Q(last)-Q0
++    // wrap remains present, so each 16-node Galaxy is a complete four-K4 ring.
++    if (_chassis_linkspeed) return result;  // Galaxies meet via chassis links
++    if (local + 1 == _groups_per_galaxy &&
++        group_id + 1 < n_groups) {
++        result.push_back(group_id + 1);
++    }
++    if (local == 0 && group_id > 0) {
++        result.push_back(group_id - 1);
++    }
++    return result;
++}
++
++static bool bh_k4_lane_available(uint32_t boundary_group, uint32_t lane) {
++    switch (boundary_group % 8) {
++        case 0:
++        case 1:
++        case 2:
++            return lane == 0 || lane == 2;
++        case 4:
++        case 5:
++        case 6:
++            return lane == 1 || lane == 3;
++        default:
++            // Q3-Q4 center bridge and Q7-next-Q0 continuation have all lanes.
++            return true;
++    }
++}
++
++static uint32_t bh_k4_gateway_lane(uint32_t boundary_group, uint32_t lane) {
++    if (bh_k4_lane_available(boundary_group, lane)) {
++        return lane;
++    }
++    // Preserve the chip row while moving to the realizable chassis column.
++    return (boundary_group % 8 <= 2) ? (lane & 2) : ((lane & 2) | 1);
++}
++
++GroupChainTopology::Link& GroupChainTopology::link(uint32_t a, uint32_t b) {
++    uint64_t key = (uint64_t)a * _no_of_nodes + b;
++    auto it = _links.find(key);
++    if (it != _links.end()) {
++        return it->second;
++    }
++    const bool intra = a / _group == b / _group;
++    linkspeed_bps linkspeed = _intra_linkspeed;
++    const bool chassis = _chassis_linkspeed &&
++                         a / _group / _groups_per_galaxy !=
++                             b / _group / _groups_per_galaxy;
++    if (chassis) {
++        linkspeed = _chassis_linkspeed;
++    } else if (!intra) {
++        const bool side = _chassis_linkspeed && is_side(a);
++        linkspeed = side ? _side_inter_linkspeed : _inter_linkspeed;
++        const linkspeed_bps alt =
++            side ? _side_inter_alt_linkspeed : _inter_alt_linkspeed;
++        if (alt) {
++            const uint32_t ga = a / _group;
++            const uint32_t gb = b / _group;
++            // Number each undirected boundary by the group immediately before
++            // it around the ring. Alternating even/odd boundaries gives every
++            // group one primary and one alternate inter-group link.
++            uint32_t boundary = std::min(ga, gb);
++            const uint32_t n_groups = _no_of_nodes / _group;
++            const bool galaxy_wrap =
++                _groups_per_galaxy &&
++                ga / _groups_per_galaxy == gb / _groups_per_galaxy &&
++                std::max(ga, gb) - std::min(ga, gb) ==
++                    _groups_per_galaxy - 1;
++            const bool full_wrap =
++                !_groups_per_galaxy && _wrap &&
++                std::max(ga, gb) - std::min(ga, gb) == n_groups - 1;
++            if (galaxy_wrap || full_wrap) boundary = std::max(ga, gb);
++            if (boundary % 2) linkspeed = alt;
++        }
++    }
++    TrafficQueue* q = new TrafficQueue(
++        linkspeed, _queuesize, *_eventlist, nullptr, a, b);
++    q->forceName("gcQ_" + ntoa(a) + "_" + ntoa(b));
++    Pipe* p = new Pipe(link_latency(a, b, _hop_latency), *_eventlist);
++    p->forceName("gcP_" + ntoa(a) + "_" + ntoa(b));
++    q->setNext(p);
++    Link l{q, p};
++    return _links.emplace(key, l).first->second;
++}
++
++void GroupChainTopology::dump_link_traffic(std::ostream& out) const {
++    out << "HTSIM_LINK_TRAFFIC_HEADER,src,dst,total_bytes,"
++           "peak_util_1us_pct,first_service_ns,last_service_ns\n";
++    for (const auto& entry : _links) {
++        const uint32_t src = static_cast<uint32_t>(entry.first / _no_of_nodes);
++        const uint32_t dst = static_cast<uint32_t>(entry.first % _no_of_nodes);
++        const TrafficQueue* q = entry.second.queue;
++        if (!q || q->total_bytes() == 0) continue;
++        out << "HTSIM_LINK_TRAFFIC," << src << "," << dst << ","
++            << q->total_bytes() << "," << q->peak_util_pct() << ","
++            << timeAsNs(q->first_service()) << ","
++            << timeAsNs(q->last_service()) << "\n";
++    }
++    if (link_pcap_writer) link_pcap_writer->flush();
++}
++
++void GroupChainTopology::enable_link_pcap(const std::string& path,
++                                          uint64_t max_records) {
++    link_pcap_writer = std::make_unique<LinkPcapWriter>(path, max_records);
++}
++
++void GroupChainTopology::set_chassis(linkspeed_bps chassis, uint32_t side_mask,
++                                     linkspeed_bps side_inter,
++                                     linkspeed_bps side_inter_alt) {
++    assert(_links.empty() && _groups_per_galaxy % 2 == 0 && side_mask);
++    _chassis_linkspeed = chassis;
++    _side_mask = side_mask;
++    _side_inter_linkspeed = side_inter;
++    _side_inter_alt_linkspeed = side_inter_alt;
++}
++
++uint32_t GroupChainTopology::chassis_peer(uint32_t node, int dir) const {
++    const uint32_t gpg = _groups_per_galaxy;
++    const uint32_t group_id = node / _group;
++    const uint32_t local = group_id % gpg;
++    const int64_t galaxy = group_id / gpg + dir;
++    return static_cast<uint32_t>((galaxy * gpg + (gpg - 1 - local)) * _group +
++                                 node % _group);
++}
++
++vector<const Route*>* GroupChainTopology::get_bidir_paths(uint32_t src,
++                                                          uint32_t dest,
++                                                          bool reverse) {
++    auto* paths = new vector<const Route*>();
++    Route* routeout = new Route();
++    Route* routeback = reverse ? new Route() : nullptr;
++
++    vector<pair<uint32_t, uint32_t>> hops;
++    uint32_t cur = src;
++    if (_chassis_linkspeed && _galaxy_a2a) {
++        const uint32_t gpg = _groups_per_galaxy;
++        auto galaxy = [&](uint32_t n) { return n / _group / gpg; };
++        if (galaxy(cur) != galaxy(dest)) {
++            // One direct chassis hop to the same-position (or tray-shifted)
++            // SiP of the destination Galaxy, then the local K6 ring / tray
++            // route.
++            const uint32_t tray = (cur / _group) % gpg;
++            const uint32_t peer =
++                galaxy(dest) * gpg * _group +
++                ((tray + _galaxy_a2a_shift) % gpg) * _group + cur % _group;
++            hops.emplace_back(cur, peer);
++            cur = peer;
++        }
++    } else if (_chassis_linkspeed) {
++        const uint32_t gpg = _groups_per_galaxy;
++        auto galaxy = [&](uint32_t n) { return n / _group / gpg; };
++        while (galaxy(cur) != galaxy(dest)) {
++            const int dir = galaxy(dest) > galaxy(cur) ? 1 : -1;
++            // Exit through the facing half of this Galaxy: stay in the
++            // current group if it faces that way, else cross to its mirror
++            // group, and use the nearest side SiP of that group.
++            uint32_t local = (cur / _group) % gpg;
++            if ((dir > 0) != (local >= gpg / 2)) local = gpg - 1 - local;
++            const uint32_t lane = cur % _group;
++            uint32_t exit_lane = lane;
++            for (uint32_t d = 0; !((_side_mask >> exit_lane) & 1u); d++) {
++                if (lane >= d && ((_side_mask >> (lane - d)) & 1u)) {
++                    exit_lane = lane - d;
++                } else if (lane + d < _group &&
++                           ((_side_mask >> (lane + d)) & 1u)) {
++                    exit_lane = lane + d;
++                }
++            }
++            const uint32_t exit_node =
++                (galaxy(cur) * gpg + local) * _group + exit_lane;
++            route_local(cur, exit_node, hops);
++            const uint32_t peer = chassis_peer(cur, dir);
++            hops.emplace_back(cur, peer);
++            cur = peer;
++        }
++    }
++    route_local(cur, dest, hops);
++
++    for (auto& h : hops) {
++        Link& l = link(h.first, h.second);
++        routeout->push_back(l.queue);
++        routeout->push_back(l.pipe);
++    }
++    if (reverse) {
++        for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
++            Link& l = link(it->second, it->first);
++            routeback->push_back(l.queue);
++            routeback->push_back(l.pipe);
++        }
++        routeout->set_reverse(routeback);
++        routeback->set_reverse(routeout);
++    }
++    paths->push_back(routeout);
++    return paths;
++}
++
++void GroupChainTopology::route_local(uint32_t& cur, uint32_t dest,
++                                     vector<pair<uint32_t, uint32_t>>& hops) {
++    const uint32_t gs = cur / _group, gd = dest / _group;
++    if (gs != gd) {
++        if (_groups_per_galaxy) {
++            const uint32_t n_groups = _no_of_nodes / _group;
++            const uint32_t gpg = _groups_per_galaxy;
++            const uint32_t ls = gs % gpg, ld = gd % gpg;
++            vector<uint32_t> group_path;
++            if (_balance_ties && gs / gpg == gd / gpg && gpg % 2 == 0 &&
++                (ld + gpg - ls) % gpg == gpg / 2) {
++                const bool fwd = gs % 2 == 0;
++                uint32_t at = ls;
++                for (uint32_t k = 0; k < gpg / 2; k++) {
++                    at = fwd ? (at + 1) % gpg : (at + gpg - 1) % gpg;
++                    group_path.push_back(gs - ls + at);
++                }
++            } else {
++                vector<int32_t> prev(n_groups, -1);
++                queue<uint32_t> pending;
++                prev[gs] = static_cast<int32_t>(gs);
++                pending.push(gs);
++                while (!pending.empty() && prev[gd] < 0) {
++                    const uint32_t at = pending.front();
++                    pending.pop();
++                    for (uint32_t next : group_neighbours(at)) {
++                        if (prev[next] < 0) {
++                            prev[next] = static_cast<int32_t>(at);
++                            pending.push(next);
++                        }
++                    }
++                }
++                assert(prev[gd] >= 0);
++                for (uint32_t at = gd; at != gs;
++                     at = static_cast<uint32_t>(prev[at])) {
++                    group_path.push_back(at);
++                }
++                std::reverse(group_path.begin(), group_path.end());
++            }
++            for (uint32_t next_group : group_path) {
++                const uint32_t cur_group = cur / _group;
++                uint32_t lane = cur % _group;
++                if (_bh_k4_constrained) {
++                    const uint32_t boundary = std::min(cur_group, next_group);
++                    const uint32_t gateway =
++                        bh_k4_gateway_lane(boundary, lane);
++                    if (gateway != lane) {
++                        const uint32_t gateway_node =
++                            cur_group * _group + gateway;
++                        hops.emplace_back(cur, gateway_node);
++                        cur = gateway_node;
++                        lane = gateway;
++                    }
++                }
++                const uint32_t nxt = next_group * _group + lane;
++                hops.emplace_back(cur, nxt);
++                cur = nxt;
++            }
++        } else {
++        bool go_fwd;
++        uint32_t nsteps;
++        if (_wrap) {
++            const uint32_t n_groups = _no_of_nodes / _group;
++            uint32_t fwd = (gd + n_groups - gs) % n_groups;
++            uint32_t bwd = n_groups - fwd;
++            go_fwd = fwd < bwd || (fwd == bwd && !(_balance_ties && gs % 2));
++            nsteps = go_fwd ? fwd : bwd;
++        } else {
++            go_fwd = gd > gs;
++            nsteps = go_fwd ? gd - gs : gs - gd;
++        }
++        for (uint32_t k = 0; k < nsteps; k++) {
++            const uint32_t cur_group = cur / _group;
++            uint32_t next_group;
++            if (_wrap) {
++                next_group = go_fwd ? (cur_group + 1) % (_no_of_nodes / _group)
++                                    : (cur_group + _no_of_nodes / _group - 1) %
++                                          (_no_of_nodes / _group);
++            } else {
++                next_group = go_fwd ? cur_group + 1 : cur_group - 1;
++            }
++            uint32_t lane = cur % _group;
++            if (_bh_k4_constrained) {
++                const uint32_t boundary = go_fwd ? cur_group : next_group;
++                const uint32_t gateway = bh_k4_gateway_lane(boundary, lane);
++                if (gateway != lane) {
++                    uint32_t gateway_node = cur_group * _group + gateway;
++                    hops.emplace_back(cur, gateway_node);
++                    cur = gateway_node;
++                    lane = gateway;
++                }
++            }
++            const uint32_t nxt = next_group * _group + lane;
++            hops.emplace_back(cur, nxt);
++            cur = nxt;
++        }
++        }
++    }
++    if (cur != dest) {
++        hops.emplace_back(cur, dest);  // one in-group hop on the K_G
++        cur = dest;
++    }
++}
++
++vector<uint32_t>* GroupChainTopology::get_neighbours(uint32_t src) {
++    auto* n = new vector<uint32_t>();
++    uint32_t base = src - src % _group;
++    for (uint32_t r = base; r < base + _group; r++) {
++        if (r != src) n->push_back(r);
++    }
++    const uint32_t group_id = src / _group;
++    const uint32_t lane = src % _group;
++    for (uint32_t neighbour : group_neighbours(group_id)) {
++        if (_bh_k4_constrained) {
++            const uint32_t boundary = min(group_id, neighbour);
++            if (!bh_k4_lane_available(boundary, lane)) continue;
++        }
++        n->push_back(neighbour * _group + lane);
++    }
++    if (_chassis_linkspeed && _galaxy_a2a) {
++        const uint32_t per_galaxy = _groups_per_galaxy * _group;
++        const uint32_t n_galaxies = _no_of_nodes / per_galaxy;
++        const uint32_t galaxy = src / per_galaxy;
++        const uint32_t gpg = _groups_per_galaxy;
++        const uint32_t tray = (src / _group) % gpg;
++        const uint32_t pos =
++            ((tray + _galaxy_a2a_shift) % gpg) * _group + src % _group;
++        for (uint32_t g = 0; g < n_galaxies; g++) {
++            if (g != galaxy) n->push_back(g * per_galaxy + pos);
++        }
++    } else if (_chassis_linkspeed && is_side(src)) {
++        const uint32_t gpg = _groups_per_galaxy;
++        const uint32_t galaxy = group_id / gpg;
++        const int dir = group_id % gpg >= gpg / 2 ? 1 : -1;
++        if ((dir > 0 && galaxy + 1 < _no_of_nodes / _group / gpg) ||
++            (dir < 0 && galaxy > 0)) {
++            n->push_back(chassis_peer(src, dir));
++        }
++    }
++    return n;
++}
++
++TrayGridTopology::TrayGridTopology(uint32_t rows, uint32_t cols, uint32_t tray,
++                                   const std::string& owners,
++                                   linkspeed_bps intra_linkspeed,
++                                   linkspeed_bps port_linkspeed,
++                                   mem_b queuesize,
++                                   simtime_picosec hop_latency,
++                                   EventList* eventlist)
++    : _rows(rows), _cols(cols), _tray(tray), _no_of_nodes(rows * cols * tray),
++      _col_owners(rows - 1), _row_owners(cols - 1),
++      _intra_linkspeed(intra_linkspeed), _port_linkspeed(port_linkspeed),
++      _queuesize(queuesize), _hop_latency(hop_latency), _eventlist(eventlist) {
++    if (rows % 2 || cols % 2 || rows < 2 || cols < 2) {
++        throw std::runtime_error("tray grid needs even rows and cols");
++    }
++    std::stringstream per_sip(owners);
++    std::string entry;
++    uint32_t sip = 0;
++    while (std::getline(per_sip, entry, ';')) {
++        if (sip >= _tray) throw std::runtime_error("tray grid owners: too many SiPs");
++        std::stringstream tags(entry);
++        std::string tag;
++        while (std::getline(tags, tag, ',')) {
++            if (tag.size() < 2 || (tag[0] != 'c' && tag[0] != 'r')) {
++                throw std::runtime_error("tray grid owners: bad tag '" + tag + "'");
++            }
++            const uint32_t m = (uint32_t)std::stoul(tag.substr(1));
++            auto& table = tag[0] == 'c' ? _col_owners : _row_owners;
++            if (m >= table.size()) {
++                throw std::runtime_error("tray grid owners: matching out of range '" + tag + "'");
++            }
++            auto& o = table[m];
++            if (std::find(o.begin(), o.end(), sip) != o.end()) {
++                throw std::runtime_error("tray grid owners: duplicate '" + tag + "'");
++            }
++            o.push_back(sip);
++        }
++        sip++;
++    }
++    for (auto* table : {&_col_owners, &_row_owners}) {
++        for (const auto& o : *table) {
++            if (o.empty()) throw std::runtime_error("tray grid owners: a matching has no port");
++        }
++    }
++    cout << "TrayGrid topology with " << _no_of_nodes << " nodes: " << _rows << " x "
++         << _cols << " trays of K" << _tray << ", intra link "
++         << speedAsGbps(_intra_linkspeed) << " Gbps, tray port "
++         << speedAsGbps(_port_linkspeed) << " Gbps, hop " << timeAsNs(_hop_latency)
++         << " ns, qsize " << _queuesize << " B, owners " << owners << endl;
++}
++
++uint32_t TrayGridTopology::matching(uint32_t n, uint32_t a, uint32_t b) {
++    const uint32_t k = n - 1;
++    if (a == k) return b;
++    if (b == k) return a;
++    return ((a + b) * (n / 2)) % k;  // n / 2 is the inverse of 2 mod n - 1
++}
++
++uint32_t TrayGridTopology::partner(uint32_t n, uint32_t m, uint32_t a) {
++    const uint32_t k = n - 1;
++    if (a == k) return m;
++    if (a == m) return k;
++    return (2 * m + k - a) % k;
++}
++
++const vector<uint32_t>& TrayGridTopology::hop_owners(uint32_t ta, uint32_t tb) const {
++    const uint32_t ra = ta / _cols, ca = ta % _cols, rb = tb / _cols, cb = tb % _cols;
++    if (ca == cb) return _col_owners[matching(_rows, ra, rb)];
++    assert(ra == rb);
++    return _row_owners[matching(_cols, ca, cb)];
++}
++
++TrayGridTopology::Link& TrayGridTopology::link(uint32_t a, uint32_t b) {
++    uint64_t key = (uint64_t)a * _no_of_nodes + b;
++    auto it = _links.find(key);
++    if (it != _links.end()) return it->second;
++    const bool intra = a / _tray == b / _tray;
++    TrafficQueue* q = new TrafficQueue(intra ? _intra_linkspeed : _port_linkspeed,
++                                       _queuesize, *_eventlist, nullptr, a, b);
++    q->forceName("tgQ_" + ntoa(a) + "_" + ntoa(b));
++    Pipe* p = new Pipe(link_latency(a, b, _hop_latency), *_eventlist);
++    p->forceName("tgP_" + ntoa(a) + "_" + ntoa(b));
++    q->setNext(p);
++    return _links.emplace(key, Link{q, p}).first->second;
++}
++
++vector<const Route*>* TrayGridTopology::get_bidir_paths(uint32_t src, uint32_t dest,
++                                                        bool reverse) {
++    const uint32_t st = src / _tray, dt = dest / _tray;
++    const uint32_t s = src % _tray, d = dest % _tray;
++    vector<uint32_t> trays{st};
++    if (st != dt) {
++        const uint32_t sr = st / _cols, sc = st % _cols, dr = dt / _cols, dc = dt % _cols;
++        if (sr != dr && sc != dc) {
++            const bool col_first = (s + d + st + dt) % 2 == 0;
++            trays.push_back(col_first ? dr * _cols + sc : sr * _cols + dc);
++        }
++        trays.push_back(dt);
++    }
++    vector<pair<uint32_t, uint32_t>> hops;
++    uint32_t cur = s;
++    for (size_t i = 0; i + 1 < trays.size(); i++) {
++        const auto& o = hop_owners(trays[i], trays[i + 1]);
++        uint32_t out = cur;
++        if (std::find(o.begin(), o.end(), cur) == o.end()) {
++            vector<uint32_t> both;
++            if (i + 2 < trays.size()) {
++                const auto& nxt = hop_owners(trays[i + 1], trays[i + 2]);
++                for (uint32_t x : o)
++                    if (std::find(nxt.begin(), nxt.end(), x) != nxt.end()) both.push_back(x);
++            } else if (std::find(o.begin(), o.end(), d) != o.end()) {
++                both.push_back(d);
++            }
++            out = both.empty() ? o[(s + d) % o.size()] : both[(s + d) % both.size()];
++            hops.emplace_back(trays[i] * _tray + cur, trays[i] * _tray + out);
++        }
++        hops.emplace_back(trays[i] * _tray + out, trays[i + 1] * _tray + out);
++        cur = out;
++    }
++    if (cur != d) hops.emplace_back(dt * _tray + cur, dest);
++
++    auto* paths = new vector<const Route*>();
++    Route* routeout = new Route();
++    Route* routeback = reverse ? new Route() : nullptr;
++    for (auto& h : hops) {
++        Link& l = link(h.first, h.second);
++        routeout->push_back(l.queue);
++        routeout->push_back(l.pipe);
++    }
++    if (reverse) {
++        for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
++            Link& l = link(it->second, it->first);
++            routeback->push_back(l.queue);
++            routeback->push_back(l.pipe);
++        }
++        routeout->set_reverse(routeback);
++        routeback->set_reverse(routeout);
++    }
++    paths->push_back(routeout);
++    return paths;
++}
++
++vector<uint32_t>* TrayGridTopology::get_neighbours(uint32_t src) {
++    auto* n = new vector<uint32_t>();
++    const uint32_t t = src / _tray, s = src % _tray, r = t / _cols, c = t % _cols;
++    for (uint32_t x = 0; x < _tray; x++)
++        if (x != s) n->push_back(t * _tray + x);
++    for (uint32_t m = 0; m < _col_owners.size(); m++) {
++        const auto& o = _col_owners[m];
++        if (std::find(o.begin(), o.end(), s) != o.end())
++            n->push_back((partner(_rows, m, r) * _cols + c) * _tray + s);
++    }
++    for (uint32_t m = 0; m < _row_owners.size(); m++) {
++        const auto& o = _row_owners[m];
++        if (std::find(o.begin(), o.end(), s) != o.end())
++            n->push_back((r * _cols + partner(_cols, m, c)) * _tray + s);
++    }
++    return n;
++}
++
++void TrayGridTopology::dump_link_traffic(std::ostream& out) const {
++    out << "HTSIM_LINK_TRAFFIC_HEADER,src,dst,total_bytes,"
++           "peak_util_1us_pct,first_service_ns,last_service_ns\n";
++    for (const auto& entry : _links) {
++        const uint32_t src = static_cast<uint32_t>(entry.first / _no_of_nodes);
++        const uint32_t dst = static_cast<uint32_t>(entry.first % _no_of_nodes);
++        const TrafficQueue* q = entry.second.queue;
++        if (!q || q->total_bytes() == 0) continue;
++        out << "HTSIM_LINK_TRAFFIC," << src << "," << dst << ","
++            << q->total_bytes() << "," << q->peak_util_pct() << ","
++            << timeAsNs(q->first_service()) << ","
++            << timeAsNs(q->last_service()) << "\n";
++    }
++}
++
++ExplicitTopology::ExplicitTopology(uint32_t n_nodes, const std::string& link_file,
++                                   const std::string& route_file, mem_b queuesize,
++                                   simtime_picosec hop_latency, EventList* eventlist)
++    : _no_of_nodes(n_nodes), _n_total(n_nodes), _queuesize(queuesize),
++      _hop_latency(hop_latency), _eventlist(eventlist) {
++    std::ifstream lf(link_file);
++    if (!lf) throw std::runtime_error("cannot open link file: " + link_file);
++    struct Line {
++        uint32_t a, b;
++        double gbps, lat_ns;
++    };
++    std::vector<Line> lines;
++    std::string text;
++    while (std::getline(lf, text)) {
++        std::stringstream ss(text);
++        Line l{0, 0, 0.0, -1.0};
++        if (!(ss >> l.a >> l.b >> l.gbps)) continue;
++        ss >> l.lat_ns;
++        if (l.a == l.b || l.gbps <= 0) {
++            throw std::runtime_error("bad link line in " + link_file + ": " + text);
++        }
++        _n_total = std::max(_n_total, std::max(l.a, l.b) + 1);
++        lines.push_back(l);
++    }
++    _adj.resize(_n_total);
++    size_t n_links = 0;
++    for (const Line& l : lines) {
++        const uint64_t key = (uint64_t)l.a * _n_total + l.b;
++        if (!_gbps.count(key)) _adj[l.a].push_back(l.b);
++        _gbps[key] += l.gbps;
++        if (l.lat_ns >= 0) _lat_ns[key] = l.lat_ns;
++        n_links++;
++    }
++    size_t n_routes = 0;
++    if (!route_file.empty()) {
++        std::ifstream rf(route_file);
++        if (!rf) throw std::runtime_error("cannot open route file: " + route_file);
++        std::string line;
++        while (std::getline(rf, line)) {
++            std::stringstream ss(line);
++            uint32_t s, t, x;
++            if (!(ss >> s >> t)) continue;
++            std::vector<uint32_t> path;
++            while (ss >> x) path.push_back(x);
++            if (path.size() < 2 || path.front() != s || path.back() != t) {
++                throw std::runtime_error("bad route line in " + route_file + ": " + line);
++            }
++            for (size_t i = 0; i + 1 < path.size(); i++) {
++                if (!_gbps.count((uint64_t)path[i] * _n_total + path[i + 1])) {
++                    throw std::runtime_error("route uses a missing link: " + line);
++                }
++            }
++            _routes[(uint64_t)s * _n_total + t] = std::move(path);
++            n_routes++;
++        }
++    }
++    cout << "Explicit topology with " << _no_of_nodes << " nodes (+"
++         << _n_total - _no_of_nodes << " switch nodes): " << _gbps.size()
++         << " directed links (" << n_links << " lines) from " << link_file << ", "
++         << n_routes << " routes from " << (route_file.empty() ? "(none)" : route_file)
++         << ", hop " << timeAsNs(_hop_latency) << " ns, qsize " << _queuesize << " B" << endl;
++}
++
++vector<uint32_t> ExplicitTopology::bfs_path(uint32_t src, uint32_t dest) const {
++    vector<int64_t> prev(_n_total, -1);
++    queue<uint32_t> q;
++    prev[src] = src;
++    q.push(src);
++    while (!q.empty() && prev[dest] < 0) {
++        const uint32_t u = q.front();
++        q.pop();
++        for (uint32_t v : _adj[u]) {
++            if (prev[v] < 0) {
++                prev[v] = u;
++                q.push(v);
++            }
++        }
++    }
++    if (prev[dest] < 0) throw std::runtime_error("explicit topology: no path");
++    vector<uint32_t> path{dest};
++    while (path.back() != src) path.push_back((uint32_t)prev[path.back()]);
++    std::reverse(path.begin(), path.end());
++    return path;
++}
++
++ExplicitTopology::Link& ExplicitTopology::link(uint32_t a, uint32_t b) {
++    const uint64_t key = (uint64_t)a * _n_total + b;
++    auto it = _links.find(key);
++    if (it != _links.end()) return it->second;
++    auto g = _gbps.find(key);
++    if (g == _gbps.end()) throw std::runtime_error("explicit topology: missing link");
++    TrafficQueue* q = new TrafficQueue(speedFromGbps(g->second), _queuesize, *_eventlist,
++                                       nullptr, a, b);
++    q->forceName("exQ_" + ntoa(a) + "_" + ntoa(b));
++    auto lat = _lat_ns.find(key);
++    Pipe* p = new Pipe(lat != _lat_ns.end() ? timeFromNs(lat->second)
++                                            : link_latency(a, b, _hop_latency),
++                       *_eventlist);
++    p->forceName("exP_" + ntoa(a) + "_" + ntoa(b));
++    q->setNext(p);
++    return _links.emplace(key, Link{q, p}).first->second;
++}
++
++vector<const Route*>* ExplicitTopology::get_bidir_paths(uint32_t src, uint32_t dest,
++                                                        bool reverse) {
++    auto it = _routes.find((uint64_t)src * _n_total + dest);
++    const vector<uint32_t> path = it != _routes.end() ? it->second : bfs_path(src, dest);
++    auto* paths = new vector<const Route*>();
++    Route* routeout = new Route();
++    Route* routeback = reverse ? new Route() : nullptr;
++    for (size_t i = 0; i + 1 < path.size(); i++) {
++        Link& l = link(path[i], path[i + 1]);
++        routeout->push_back(l.queue);
++        routeout->push_back(l.pipe);
++    }
++    if (reverse) {
++        for (size_t i = path.size() - 1; i > 0; i--) {
++            Link& l = link(path[i], path[i - 1]);
++            routeback->push_back(l.queue);
++            routeback->push_back(l.pipe);
++        }
++        routeout->set_reverse(routeback);
++        routeback->set_reverse(routeout);
++    }
++    paths->push_back(routeout);
++    return paths;
++}
++
++vector<uint32_t>* ExplicitTopology::get_neighbours(uint32_t src) {
++    return new vector<uint32_t>(_adj[src]);
++}
++
++void ExplicitTopology::dump_link_traffic(std::ostream& out) const {
++    out << "HTSIM_LINK_TRAFFIC_HEADER,src,dst,total_bytes,"
++           "peak_util_1us_pct,first_service_ns,last_service_ns\n";
++    for (const auto& entry : _links) {
++        const uint32_t src = static_cast<uint32_t>(entry.first / _n_total);
++        const uint32_t dst = static_cast<uint32_t>(entry.first % _n_total);
++        const TrafficQueue* q = entry.second.queue;
++        if (!q || q->total_bytes() == 0) continue;
++        out << "HTSIM_LINK_TRAFFIC," << src << "," << dst << ","
++            << q->total_bytes() << "," << q->peak_util_pct() << ","
++            << timeAsNs(q->first_service()) << ","
++            << timeAsNs(q->last_service()) << "\n";
++    }
++}

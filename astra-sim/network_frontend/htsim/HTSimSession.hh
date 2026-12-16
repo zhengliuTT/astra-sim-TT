@@ -39,7 +39,7 @@ class FlowInfo {
 struct HTSimConf {
     // When this option is true, a flow will be marked as finished for the receiver
     // as soon as the last packet is received instead of waiting for sender to get ack.
-    bool recv_flow_finish;
+    bool recv_flow_finish = false;
 };
 
 class MsgEvent {

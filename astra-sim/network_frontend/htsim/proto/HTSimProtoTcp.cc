@@ -52,7 +52,10 @@ static void print_path(std::ofstream &paths,const Route* rt){
 
 // Impl constructor that loads config for session
 HTSimProtoTcp::HTSimProtoTcp(const HTSim::tm_info* const tm, int argc, char** argv) {
-    eventlist.setEndtime(timeFromSec(4));
+    // Llama-70B decode with many TP all-reduces can need minutes of sim time
+    // under TCP (packet-level RTT/RTO). Keep a generous ceiling; CompletionTracker
+    // stops early once every rank finishes.
+    eventlist.setEndtime(timeFromSec(3600));
     c = std::make_unique<Clock>(timeFromSec(50 / 100.), eventlist);
     no_of_nodes = tm->nodes;
     linkspeed = speedFromMbps((double)HOST_NIC);
@@ -76,6 +79,111 @@ HTSimProtoTcp::HTSimProtoTcp(const HTSim::tm_info* const tm, int argc, char** ar
         } else if (!strcmp(argv[i], "-topo")) {
             topo_file = argv[i + 1];
             cout << "FatTree topology input file: " << topo_file << endl;
+            i++;
+        } else if (!strcmp(argv[i], "-torus")) {
+            torus_dims_str = argv[i + 1];  // e.g. "8,4" or "32"
+            cout << "Torus topology dims: " << torus_dims_str << endl;
+            i++;
+        } else if (!strcmp(argv[i], "-torus_linkspeed_gbps")) {
+            torus_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-torus_latency_ns")) {
+            torus_latency_ns = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-torus_qsize_pkts")) {
+            torus_qsize_pkts = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-torus_fc_group")) {
+            torus_fc_group = (uint32_t)atoi(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_chain")) {
+            group_chain = (uint32_t)atoi(argv[i + 1]);
+            group_wrap = false;
+            cout << "GroupChain topology, group size: " << group_chain << endl;
+            i++;
+        } else if (!strcmp(argv[i], "-group_ring")) {
+            group_chain = (uint32_t)atoi(argv[i + 1]);
+            group_wrap = true;
+            cout << "GroupRing topology, group size: " << group_chain << endl;
+            i++;
+        } else if (!strcmp(argv[i], "-groups_per_galaxy")) {
+            groups_per_galaxy = (uint32_t)atoi(argv[i + 1]);
+            cout << "GroupRing segmentation, groups per Galaxy: "
+                 << groups_per_galaxy << endl;
+            i++;
+        } else if (!strcmp(argv[i], "-bh_k4_chain")) {
+            group_chain = 4;
+            group_wrap = false;
+            bh_k4_constrained = true;
+            cout << "BH constrained K4 chain topology" << endl;
+        } else if (!strcmp(argv[i], "-bh_k4_ring")) {
+            group_chain = 4;
+            group_wrap = true;
+            bh_k4_constrained = true;
+            cout << "BH constrained K4 ring topology" << endl;
+        } else if (!strcmp(argv[i], "-group_intra_linkspeed_gbps")) {
+            group_intra_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_inter_linkspeed_gbps")) {
+            group_inter_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_inter_alt_linkspeed_gbps")) {
+            group_inter_alt_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_chassis_linkspeed_gbps")) {
+            group_chassis_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_side_lanes")) {
+            // comma-separated in-group positions that own a chassis link
+            std::stringstream ss(argv[i + 1]);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty()) group_side_mask |= 1u << atoi(tok.c_str());
+            }
+            i++;
+        } else if (!strcmp(argv[i], "-group_side_inter_linkspeed_gbps")) {
+            group_side_inter_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_side_inter_alt_linkspeed_gbps")) {
+            group_side_inter_alt_linkspeed_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-group_balance_ties")) {
+            group_balance_ties = true;
+            cout << "GroupRing equal-length paths split by source-group parity" << endl;
+        } else if (!strcmp(argv[i], "-group_galaxy_a2a")) {
+            group_galaxy_a2a = true;
+            cout << "Galaxies fully connected: one chassis link per SiP to every other Galaxy" << endl;
+        } else if (!strcmp(argv[i], "-group_galaxy_a2a_shift")) {
+            group_galaxy_a2a_shift = atoi(argv[i + 1]);
+            i++;
+            cout << "Galaxy all-to-all chassis links land on tray + " << group_galaxy_a2a_shift
+                 << " of the peer Galaxy" << endl;
+        } else if (!strcmp(argv[i], "-link_file")) {
+            link_file = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-route_file")) {
+            route_file = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-tray_grid")) {
+            tray_grid_str = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-tray_grid_owners")) {
+            tray_grid_owners = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-tray_grid_port_gbps")) {
+            tray_grid_port_gbps = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-inter_tray_latency_ns")) {
+            inter_tray_latency_ns = atof(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-inter_tray_size")) {
+            inter_tray_size = atoi(argv[i + 1]);
+            i++;
+        } else if (!strcmp(argv[i], "-link_pcap")) {
+            link_pcap_path = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-link_pcap_packets")) {
+            link_pcap_packets = strtoull(argv[i + 1], nullptr, 10);
             i++;
         } else if (!strcmp(argv[i], "UNCOUPLED"))
             algo = UNCOUPLED;
@@ -137,7 +245,116 @@ HTSimProtoTcp::HTSimProtoTcp(const HTSim::tm_info* const tm, int argc, char** ar
 
 #ifdef FAT_TREE
 
-if (topo_file) {
+if (inter_tray_latency_ns > 0) {
+    set_inter_tray_latency(inter_tray_size, timeFromNs(inter_tray_latency_ns));
+    cout << "Inter-tray links (blocks of " << inter_tray_size << " ranks): "
+         << inter_tray_latency_ns << " ns" << endl;
+}
+if (!link_file.empty()) {
+    explicit_top = std::make_unique<ExplicitTopology>(
+        no_of_nodes, link_file, route_file, memFromPkt(torus_qsize_pkts),
+        timeFromNs(torus_latency_ns), &eventlist);
+    active_top = explicit_top.get();
+} else if (!tray_grid_str.empty()) {
+    std::vector<uint32_t> g;
+    {
+        std::stringstream ss(tray_grid_str);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) g.push_back((uint32_t)atoi(tok.c_str()));
+    }
+    if (g.size() != 3 || tray_grid_owners.empty() || tray_grid_port_gbps <= 0) {
+        cerr << "-tray_grid R,C,T needs -tray_grid_owners and -tray_grid_port_gbps" << endl;
+        exit(1);
+    }
+    const double intra_gbps = group_intra_linkspeed_gbps > 0
+                                  ? group_intra_linkspeed_gbps
+                                  : torus_linkspeed_gbps;
+    tray_top = std::make_unique<TrayGridTopology>(
+        g[0], g[1], g[2], tray_grid_owners, speedFromGbps(intra_gbps),
+        speedFromGbps(tray_grid_port_gbps), memFromPkt(torus_qsize_pkts),
+        timeFromNs(torus_latency_ns), &eventlist);
+    if (tray_top->no_of_nodes() != no_of_nodes) {
+        std::cerr << "Mismatch between connection matrix (" << no_of_nodes
+        << " nodes) and tray grid (" << tray_top->no_of_nodes() << " nodes)" << endl;
+        exit(1);
+    }
+    active_top = tray_top.get();
+} else if (group_chain > 1) {
+    // K_G groups of consecutive ranks joined by same-position links. Separate
+    // rates are optional; absent overrides inherit the common torus link rate.
+    const double intra_gbps = group_intra_linkspeed_gbps > 0
+                                  ? group_intra_linkspeed_gbps
+                                  : torus_linkspeed_gbps;
+    const double inter_gbps = group_inter_linkspeed_gbps > 0
+                                  ? group_inter_linkspeed_gbps
+                                  : torus_linkspeed_gbps;
+    const double inter_alt_gbps = group_inter_alt_linkspeed_gbps > 0
+                                      ? group_inter_alt_linkspeed_gbps
+                                      : 0.0;
+    chain_top = std::make_unique<GroupChainTopology>(
+        no_of_nodes, group_chain, speedFromGbps(intra_gbps),
+        speedFromGbps(inter_gbps),
+        inter_alt_gbps > 0 ? speedFromGbps(inter_alt_gbps) : 0,
+        memFromPkt(torus_qsize_pkts), timeFromNs(torus_latency_ns), &eventlist,
+        logfile.get(), group_wrap, bh_k4_constrained, groups_per_galaxy);
+    chain_top->set_balance_ties(group_balance_ties);
+    if (group_chassis_linkspeed_gbps > 0) {
+        const uint32_t mask = group_side_mask ? group_side_mask : 0x55555555u &
+                                                     ((1u << group_chain) - 1);
+        const double side_gbps = group_side_inter_linkspeed_gbps > 0
+                                     ? group_side_inter_linkspeed_gbps
+                                     : inter_gbps;
+        const double side_alt_gbps = group_side_inter_alt_linkspeed_gbps > 0
+                                         ? group_side_inter_alt_linkspeed_gbps
+                                         : side_gbps;
+        chain_top->set_chassis(speedFromGbps(group_chassis_linkspeed_gbps), mask,
+                               speedFromGbps(side_gbps),
+                               speedFromGbps(side_alt_gbps));
+        chain_top->set_galaxy_all_to_all(group_galaxy_a2a);
+        if (group_galaxy_a2a_shift) {
+            if (!group_galaxy_a2a ||
+                (2 * group_galaxy_a2a_shift) % groups_per_galaxy != 0) {
+                cerr << "-group_galaxy_a2a_shift needs -group_galaxy_a2a and "
+                        "2*shift == groups_per_galaxy" << endl;
+                exit(1);
+            }
+            chain_top->set_galaxy_a2a_shift(group_galaxy_a2a_shift);
+        }
+        cout << "Galaxy chassis links " << group_chassis_linkspeed_gbps
+             << " Gbps on side positions mask 0x" << std::hex << mask << std::dec
+             << ", side ring links " << side_gbps << " / " << side_alt_gbps
+             << " Gbps" << endl;
+    }
+    if (!link_pcap_path.empty()) {
+        chain_top->enable_link_pcap(link_pcap_path, link_pcap_packets);
+        std::cout << "Writing physical-link PCAP to " << link_pcap_path
+                  << (link_pcap_packets
+                          ? " (first " + std::to_string(link_pcap_packets) +
+                                " packets)"
+                          : " (all packets)")
+                  << std::endl;
+    }
+    active_top = chain_top.get();
+} else if (!torus_dims_str.empty()) {
+    // Build a native source-routed torus/mesh. Dims parsed from "d0,d1,...".
+    std::vector<uint32_t> dims;
+    {
+        std::stringstream ss(torus_dims_str);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) dims.push_back((uint32_t)atoi(tok.c_str()));
+        }
+    }
+    torus_top = std::make_unique<TorusTopology>(
+        dims, speedFromGbps(torus_linkspeed_gbps), memFromPkt(torus_qsize_pkts),
+        timeFromNs(torus_latency_ns), &eventlist, logfile.get(), torus_fc_group);
+    active_top = torus_top.get();
+    if (active_top->no_of_nodes() != no_of_nodes) {
+        std::cerr << "Mismatch between connection matrix (" << no_of_nodes
+        << " nodes) and torus (" << active_top->no_of_nodes() << " nodes)" << endl;
+        exit(1);
+    }
+} else if (topo_file) {
 
     FatTreeTopology* top_ = FatTreeTopology::load(topo_file, qlf.get(), eventlist, memFromPkt(8),
     RANDOM, FAIR_PRIO);
@@ -148,32 +365,39 @@ if (topo_file) {
         << " nodes) and topology (" << top->no_of_nodes() << " nodes)" << endl;
         exit(1);
     }
+    active_top = top.get();
 } else {
         top = std::make_unique<FatTreeTopology>(no_of_nodes, linkspeed, memFromPkt(8), qlf.get(), &eventlist,ff,RANDOM,0);
+    active_top = top.get();
     }
 #endif
 
 #ifdef OV_FAT_TREE
     top = std::make_unique<OversubscribedFatTreeTopology>(logfile.get(), &eventlist,ff);
+    active_top = top.get();
 #endif
 
 #ifdef MH_FAT_TREE
     top = std::make_unique<MultihomedFatTreeTopology>(logfile.get(), &eventlist,ff);
+    active_top = top.get();
 #endif
 
 #ifdef STAR
     top = std::make_unique<StarTopology>(logfile.get(), &eventlist,ff);
+    active_top = top.get();
 #endif
 
 #ifdef BCUBE
     top = std::make_unique<BCubeTopology>(logfile.get(),&eventlist,ff);
+    active_top = top.get();
     std::cout << "BCUBE " << K << std::endl;
 #endif
 
 #ifdef VL2
     top = std::make_unique<VL2Topology>(logfile.get(),&eventlist,ff);
+    active_top = top.get();
 #endif
-    no_of_nodes = top->no_of_nodes();
+    no_of_nodes = active_top->no_of_nodes();
     std::cout << "actual nodes " << no_of_nodes << std::endl;
 
     net_paths = new vector<const Route*>**[no_of_nodes];
@@ -200,7 +424,7 @@ void HTSimProtoTcp::schedule_htsim_event(FlowInfo flow, int flow_id) {
     connID++;
 
     if (!net_paths[src][dst]) {
-        net_paths[src][dst] = top->get_paths(src,dst);
+        net_paths[src][dst] = active_top->get_paths(src,dst);
     }
 
 
@@ -350,6 +574,15 @@ void HTSimProtoTcp::finish() {
 #if USE_FIRST_FIT
     delete ff
 #endif
+    if (chain_top) {
+        chain_top->dump_link_traffic(std::cout);
+    }
+    if (tray_top) {
+        tray_top->dump_link_traffic(std::cout);
+    }
+    if (explicit_top) {
+        explicit_top->dump_link_traffic(std::cout);
+    }
     for (uint32_t i=0;i<no_of_nodes;i++){
         delete net_paths[i];
     }

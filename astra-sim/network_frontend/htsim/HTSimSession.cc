@@ -59,8 +59,6 @@ void HTSimSession::send_flow(FlowInfo flow,
                             void (*msg_handler)(void* fun_arg),
                             void* fun_arg) {
     // Create a MsgEvent instance and register callback function.
-    std::cout << "Send flow " << flow_id << " from " << flow.src << " to " << flow.dst
-              << " with size " << flow.size << "\n";
     MsgEvent send_event = MsgEvent(flow.src, flow.dst, Dir::Send, flow.size, fun_arg, msg_handler);
     flow_id_to_tag[flow_id] = flow.tag;
     std::pair<MsgEventKey, int> send_event_key = std::make_pair(
@@ -232,7 +230,14 @@ void HTSimSession::schedule_astra_event(long double when_ns,
                                         void* fun_arg) {
     AstraEventSrc* src = new AstraEventSrc(msg_handler, fun_arg, impl->eventlist);
     astra_events.push_back(src);
-    impl->eventlist.sourceIsPendingRel(*src, timeFromNs(when_ns));
+    // Clamp to "now" so floating-point conversion of a 0-ns delta cannot trip
+    // EventList::sourceIsPending's when>=now() assert under heavy load.
+    simtime_picosec delay = timeFromNs(static_cast<double>(when_ns));
+    simtime_picosec when = EventList::now() + delay;
+    if (when < EventList::now()) {
+        when = EventList::now();
+    }
+    impl->eventlist.sourceIsPending(*src, when);
 }
 
 // Wrapper functions
