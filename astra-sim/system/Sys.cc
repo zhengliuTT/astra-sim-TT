@@ -160,11 +160,22 @@ Sys::Sys(int id,
 
     this->roofline_enabled = false;
     this->peak_perf = 0;
+    this->compute_utilization = 1.0;
     this->roofline = nullptr;
+    this->compute_op_overhead_ns = 0;
+    this->comm_op_overhead_ns = 0;
+
+    this->polaris_enabled = false;
+    this->polaris_opstats_path = "";
+    this->polaris_compute = nullptr;
 
     this->remote_mem = remote_mem;
     this->remote_mem->set_sys(id, this);
     this->local_mem_bw = 0;
+    // SRAM tier off unless the system JSON sets local-sram-bw (see Sys.hh).
+    this->local_sram_bw = 0;
+    this->sram_size_mb = 0;
+    this->sram_op_overhead_ns = 0;
 
     this->memBus = nullptr;
     this->inp_L = 0;
@@ -266,6 +277,10 @@ Sys::Sys(int id,
 Sys::~Sys() {
     if (roofline_enabled) {
         delete this->roofline;
+    }
+    if (polaris_enabled && polaris_compute != nullptr) {
+        delete this->polaris_compute;
+        polaris_compute = nullptr;
     }
 
     all_sys[id] = nullptr;
@@ -388,10 +403,64 @@ bool Sys::initialize_sys(string name) {
         local_mem_bw = j["local-mem-bw"];
         local_mem_bw = local_mem_bw * 1000000000;  // GB/sec
     }
+    // Two-tier roofline knobs (H3 port; see the field comments in Sys.hh).
+    // sram-size-mb and local-sram-bw were already present in several system
+    // JSONs in this tree before anything read them; they now take effect only
+    // for COMP nodes that carry sram_bytes / dram_bytes.
+    if (j.contains("local-sram-bw")) {
+        local_sram_bw = j["local-sram-bw"];
+        local_sram_bw = local_sram_bw * 1000000000;  // GB/sec
+    }
+    if (j.contains("sram-size-mb")) {
+        sram_size_mb = j["sram-size-mb"].get<double>();
+    }
+    if (j.contains("sram-op-overhead-ns")) {
+        sram_op_overhead_ns = j["sram-op-overhead-ns"].get<uint64_t>();
+    }
+    if (j.contains("compute-op-overhead-ns")) {
+        compute_op_overhead_ns = j["compute-op-overhead-ns"].get<uint64_t>();
+    }
+    if (j.contains("comm-op-overhead-ns")) {
+        comm_op_overhead_ns = j["comm-op-overhead-ns"].get<uint64_t>();
+    }
+    if (j.contains("compute-utilization")) {
+        compute_utilization = j["compute-utilization"];
+        if (compute_utilization <= 0.0 || compute_utilization > 1.0) {
+            sys_panic("compute-utilization must be in (0, 1]");
+        }
+    }
     if (j.contains("roofline-enabled")) {
         if (j["roofline-enabled"] != 0) {
             roofline_enabled = true;
+            // Raw hardware peak. compute_utilization is applied per op at the
+            // get_perf() call site, so an ET may override it node by node.
             roofline = new Roofline(local_mem_bw, peak_perf);
+        }
+    }
+    if (j.contains("polaris-enabled")) {
+        if (j["polaris-enabled"] != 0) {
+            polaris_enabled = true;
+            if (j.contains("polaris-opstats")) {
+                polaris_opstats_path = j["polaris-opstats"].get<std::string>();
+            }
+            if (polaris_opstats_path.empty()) {
+                std::cerr << "[Sys] polaris-enabled requires polaris-opstats "
+                             "(path to Polaris *-opstats.json)"
+                          << std::endl;
+                exit(1);
+            }
+            try {
+                polaris_compute = new PolarisCompute(polaris_opstats_path);
+                if (id == 0) {
+                    std::cout << "[Sys] Polaris compute backend enabled ("
+                              << polaris_compute->size() << " COMP timings)"
+                              << std::endl;
+                }
+            } catch (const std::exception& e) {
+                std::cerr << "[Sys] Failed to initialize Polaris backend: "
+                          << e.what() << std::endl;
+                exit(1);
+            }
         }
     }
     this->trace_enabled = false;
@@ -402,6 +471,8 @@ bool Sys::initialize_sys(string name) {
             this->trace_enabled = false;
         }
     }
+    this->node_trace_file = j.value("node-trace-file", std::string());
+    this->node_trace_rank = j.value("node-trace-rank", 0);
     this->replay_only = false;
     if (j.contains("replay-only")) {
         if (j["replay-only"] != 0) {
@@ -409,6 +480,21 @@ bool Sys::initialize_sys(string name) {
         } else {
             this->replay_only = false;
         }
+    }
+    // One collective in flight per channel instead of per rank. Requires every
+    // COMM node in the workload ET to carry "ttsim_comm_channel"; see
+    // HardwareResource and tools/comm_channels.py.
+    this->concurrent_comm_channels = false;
+    if (j.contains("concurrent-comm-channels")) {
+        this->concurrent_comm_channels = j["concurrent-comm-channels"] != 0;
+    }
+    // One COMP node in flight per memory tier instead of per rank, so a
+    // SRAM-resident op and a DRAM-resident one overlap (the `tier_parallel`
+    // expert mode). Only COMP nodes carrying "ttsim_mem_channel" are affected;
+    // untagged nodes stay exclusive, so this is a no-op on untagged ETs.
+    this->concurrent_mem_channels = false;
+    if (j.contains("concurrent-mem-channels")) {
+        this->concurrent_mem_channels = j["concurrent-mem-channels"] != 0;
     }
     this->track_local_mem = false;
     if (j.contains("track-local-mem")) {
@@ -675,6 +761,15 @@ DataSet* Sys::generate_collective(
     uint64_t chunk_size = determine_chunk_size(size, collective_type);
     uint64_t recommended_chunk_size = chunk_size;
     int streams = ceil(((double)size) / chunk_size);
+    if (implementation_per_dimension[0]->type ==
+        CollectiveImplType::CustomCollectiveImpl) {
+        // The custom path below creates exactly one stream covering the whole
+        // size and ignores chunking, so a DataSet sized by
+        // preferred-dataset-splits would wait forever for streams that are
+        // never created and the run would hang (HTSim reports "Simulation
+        // timed out" with no rank ever finishing).
+        streams = 1;
+    }
     uint64_t remain_size;
     DataSet* dataset = new DataSet(streams);
     int pri = get_priority(explicit_priority);

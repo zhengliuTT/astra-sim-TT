@@ -13,6 +13,7 @@ LICENSE file in the root directory of this source tree.
 #include "astra-sim/system/WorkloadLayerHandlerData.hh"
 #include <json/json.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <stdlib.h>
 #include <unistd.h>
@@ -24,6 +25,105 @@ using json = nlohmann::json;
 
 typedef ChakraProtoMsg::NodeType ChakraNodeType;
 typedef ChakraProtoMsg::CollectiveCommType ChakraCollectiveCommType;
+
+namespace {
+
+// What the roofline decided for one COMP node. Both call sites in issue_comp
+// (the pure-roofline path and the Polaris fallback for nodes Polaris did not
+// time) go through roofline_comp_cost() so a node is priced the same way
+// regardless of which path reached it, and the operator statistics are
+// derived from the same numbers that set the runtime.
+struct RooflineCompCost {
+    uint64_t runtime_ns;           // elapsed + the fixed per-op overhead
+    double operational_intensity;  // num_ops / bytes the op actually moves
+    double perf;                   // achieved FLOP/s over the elapsed time
+    double memory_utilization;     // see the two definitions below
+    bool memory_bound;
+    bool two_tier;                 // priced on the SRAM/DRAM split
+};
+
+// Two-tier SRAM/DRAM roofline, ported from the H3 tree
+// (astra-sim-TT-h3 @ 518bd51, Workload.cc roofline_comp_runtime_ns) and
+// merged with this tree's per-node compute-utilization derate.
+//
+// Two-tier path -- taken only when the system JSON enables the SRAM tier
+// (local-sram-bw > 0) AND the node carries BOTH sram_bytes and dram_bytes:
+//   t_comp = num_ops / (peak_perf * utilization)
+//   t_sram = sram_bytes / local_sram_bw
+//   t_dram = dram_bytes / local_mem_bw
+//   t_mem  = concurrent_mem_channels ? max(t_sram, t_dram) : t_sram + t_dram
+//   elapsed = max(t_comp, t_mem)
+//   runtime = elapsed + (dram_bytes == 0 ? sram_op_overhead_ns
+//                                        : compute_op_overhead_ns)
+// The ONE place the two features interact is t_comp: H3 divides by the raw
+// peak, but in this tree the compute ceiling for an op is peak_perf *
+// utilization (Roofline::get_perf, node_utilization) -- the measured
+// achievable fraction that calibrates Wan2.2 and Llama. Dividing by the raw
+// peak here would silently drop that calibration for every tagged node, so
+// t_comp uses the derated ceiling. `tensor_size` is deliberately NOT used on
+// this path: the tagged byte counts replace it, and they may legitimately
+// exceed it (an SDPA node's tensor_size is one KV chunk, its DRAM stream is
+// the whole gathered KV).
+//
+// Single-tier path -- every other node -- is the pre-port computation
+// verbatim (min(bw * oi, peak * utilization), num_ops / perf), plus
+// compute_op_overhead_ns which defaults to 0, so untagged ETs and systems
+// without local-sram-bw are bit-identical to before the port.
+//
+// memory_utilization: single-tier keeps the existing definition, achieved
+// bandwidth over local_mem_bw. Two-tier reports t_mem / elapsed, i.e. the
+// fraction of the op's time the memory system is busy under the channel model
+// in force; that is 1.0 exactly when the memory term bound, whichever tier it
+// came from, and reduces to the single-tier number when one tier is empty.
+// memory_bound compares against the op's OWN ceiling (peak * utilization),
+// as the pre-port code did, not the raw peak.
+RooflineCompCost roofline_comp_cost(Sys* sys,
+                                    const shared_ptr<ETFeederNode>& node,
+                                    double num_ops,
+                                    double tensor_size,
+                                    double utilization) {
+    RooflineCompCost r{};
+    if (sys->local_sram_bw > 0.0 && node->has_attr("sram_bytes") &&
+        node->has_attr("dram_bytes")) {
+        const double sram_b =
+            static_cast<double>(node->get_attr<uint64_t>("sram_bytes", 0));
+        const double dram_b =
+            static_cast<double>(node->get_attr<uint64_t>("dram_bytes", 0));
+        const double ceiling = sys->peak_perf * utilization;
+        const double t_comp = (ceiling > 0.0) ? (num_ops / ceiling) : 0.0;
+        const double t_sram = sram_b / sys->local_sram_bw;
+        const double t_dram =
+            (sys->local_mem_bw > 0.0) ? (dram_b / sys->local_mem_bw) : 0.0;
+        const double t_mem = sys->concurrent_mem_channels
+                                 ? std::max(t_sram, t_dram)
+                                 : (t_sram + t_dram);
+        const double elapsed = std::max(t_comp, t_mem);
+        const double bytes = sram_b + dram_b;
+        r.two_tier = true;
+        r.operational_intensity = (bytes > 0.0) ? (num_ops / bytes) : 0.0;
+        r.perf = (elapsed > 0.0) ? (num_ops / elapsed) : ceiling;
+        r.memory_utilization = (elapsed > 0.0) ? (t_mem / elapsed) : 0.0;
+        r.memory_bound = t_mem > t_comp;
+        r.runtime_ns = static_cast<uint64_t>(elapsed * 1e9);
+        r.runtime_ns += (dram_b <= 0.0) ? sys->sram_op_overhead_ns
+                                        : sys->compute_op_overhead_ns;
+        return r;
+    }
+    r.two_tier = false;
+    r.operational_intensity = num_ops / tensor_size;
+    r.perf = sys->roofline->get_perf(r.operational_intensity, utilization);
+    const double elapsed = num_ops / r.perf;  // sec
+    r.memory_utilization =
+        (r.perf / r.operational_intensity) / sys->local_mem_bw;
+    // Bound against this op's own ceiling, not the raw hardware peak: with a
+    // utilization derate every op would otherwise look memory-bound.
+    r.memory_bound = r.perf < sys->peak_perf * utilization;
+    r.runtime_ns = static_cast<uint64_t>(elapsed * 1e9);  // sec -> ns
+    r.runtime_ns += sys->compute_op_overhead_ns;
+    return r;
+}
+
+}  // namespace
 
 Workload::Workload(Sys* sys, string et_filename, string comm_group_filename) {
     string workload_filename = et_filename + "." + to_string(sys->id) + ".et";
@@ -46,13 +146,28 @@ Workload::Workload(Sys* sys, string et_filename, string comm_group_filename) {
     this->et_feeder = new ETFeeder(workload_filename);
     this->comm_groups.clear();
     // TODO: parametrize the number of available hardware resources
-    this->hw_resource = new HardwareResource(1, sys->id);
+    this->hw_resource = new HardwareResource(
+        1, sys->id, sys->concurrent_comm_channels, sys->concurrent_mem_channels);
     this->local_mem_usage_tracker =
         std::make_unique<LocalMemUsageTracker>(sys->id);
     this->sys = sys;
     initialize_comm_groups(comm_group_filename);
     this->stats = new Statistics(this);
     this->is_finished = false;
+    if (!sys->node_trace_file.empty() && sys->id == sys->node_trace_rank) {
+        node_trace = std::make_unique<std::ofstream>(sys->node_trace_file);
+        *node_trace << "node_id,name,type,start_ns,end_ns\n";
+    }
+}
+
+void Workload::trace_node(const shared_ptr<ETFeederNode>& node) {
+    if (!node_trace) {
+        return;
+    }
+    const auto& st = stats->get_operator_statistics(node->id());
+    *node_trace << node->id() << ',' << node->name() << ','
+                << static_cast<uint64_t>(node->type()) << ',' << st.start_time
+                << ',' << st.end_time << '\n';
 }
 
 Workload::~Workload() {
@@ -76,6 +191,7 @@ void Workload::initialize_comm_groups(string comm_group_filename) {
     // communicator group input file is not given
     if (comm_group_filename.find("empty") != std::string::npos) {
         comm_groups.clear();
+        named_comm_groups.clear();
         return;
     }
 
@@ -84,17 +200,35 @@ void Workload::initialize_comm_groups(string comm_group_filename) {
     inFile.open(comm_group_filename);
     inFile >> j;
 
+    named_comm_groups.clear();
     for (json::iterator it = j.begin(); it != j.end(); ++it) {
         std::string comm_group_name = it.key();
         int comm_group_id = std::stoi(comm_group_name);
 
         std::vector<int> involved_NPUs;
-        for (auto id : it.value()) {
-            involved_NPUs.push_back(id);
+        std::string symbolic_name;
+        if (it.value().is_object()) {
+            // {"pg_name": "tp_width_ar", "ranks": [0,1,...]}
+            if (it.value().contains("pg_name")) {
+                symbolic_name = it.value().at("pg_name").get<std::string>();
+            }
+            for (auto id : it.value().at("ranks")) {
+                involved_NPUs.push_back(id.get<int>());
+            }
+        } else {
+            // Legacy: "1": [0,1,2,...]
+            for (auto id : it.value()) {
+                involved_NPUs.push_back(id.get<int>());
+            }
         }
 
-        comm_groups[comm_group_id] =
+        CommunicatorGroup* cg =
             new CommunicatorGroup(comm_group_id, involved_NPUs, sys);
+        comm_groups[comm_group_id] = cg;
+        if (!symbolic_name.empty() && cg->get_position_in_group() >= 0) {
+            // This rank's instance of the named process group.
+            named_comm_groups[symbolic_name] = cg;
+        }
     }
 }
 
@@ -135,16 +269,33 @@ void Workload::issue_pytorch_pg_metadata(
 
 void Workload::issue_dep_free_nodes() {
     auto& dependancy_resolver = this->et_feeder->getDependancyResolver();
-    auto dependancy_free_nodes =
-        dependancy_resolver.get_dependancy_free_nodes();
-    std::set<uint64_t> dependancy_free_nodes_set;
-    for (const auto node_id : dependancy_free_nodes) {
-        dependancy_free_nodes_set.insert(node_id);
-    }
-    for (const auto node_id : dependancy_free_nodes_set) {
-        std::shared_ptr<ETFeederNode> node = et_feeder->lookupNode(node_id);
-        if (hw_resource->is_available(node)) {
-            issue(node);
+    // Repeat until a pass issues nothing. A node that goes through
+    // skip_invalid() finishes immediately and registers no event, so nothing
+    // ever calls back into here to pick up the successors it just freed: a
+    // single pass would stall the graph on the first skipped node. That used to
+    // be unreachable because every COMP node in a roofline ET carried num_ops;
+    // an ET that prices only the ops a real profile can calibrate skips most of
+    // them. For a graph with no skips the extra pass finds nothing (an issued
+    // node has been take_node'd and is no longer dependency-free) and this is
+    // the previous behaviour plus one cheap lookup.
+    while (true) {
+        auto dependancy_free_nodes =
+            dependancy_resolver.get_dependancy_free_nodes();
+        // Copied out first: issuing mutates the resolver's own container.
+        std::set<uint64_t> dependancy_free_nodes_set;
+        for (const auto node_id : dependancy_free_nodes) {
+            dependancy_free_nodes_set.insert(node_id);
+        }
+        bool issued_any = false;
+        for (const auto node_id : dependancy_free_nodes_set) {
+            std::shared_ptr<ETFeederNode> node = et_feeder->lookupNode(node_id);
+            if (hw_resource->is_available(node)) {
+                issue(node);
+                issued_any = true;
+            }
+        }
+        if (!issued_any) {
+            return;
         }
     }
 }
@@ -172,7 +323,13 @@ void Workload::issue(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
             (node->type() == ChakraNodeType::MEM_STORE_NODE)) {
             issue_remote_mem(node);
         } else if (node->type() == ChakraNodeType::COMP_NODE) {
-            if (!this->sys->roofline_enabled) {
+            if (this->sys->polaris_enabled) {
+                if (node->is_cpu_op<bool>(false)) {
+                    issue_replay(node);
+                } else {
+                    issue_comp(node);
+                }
+            } else if (!this->sys->roofline_enabled) {
                 issue_replay(node);
             } else {
                 if (node->is_cpu_op<bool>(false)) {
@@ -236,7 +393,62 @@ void Workload::issue_remote_mem(
     sys->remote_mem->issue(node->tensor_size(), wlhd);
 }
 
+double Workload::node_utilization(
+    shared_ptr<Chakra::FeederV3::ETFeederNode> node) const {
+    // Achievable fraction of peak for THIS op. An ET that has been calibrated
+    // against a real profile carries it per node -- on Blackhole a fused
+    // 3840-wide Wan2.2 projection and a 1280-wide one differ by 2x, and the
+    // Llama-70B prefill FFN pair runs at 9% of peak where its QKV projection
+    // runs at 49% -- otherwise the system-wide value applies. Calibrations live
+    // in inputs/polaris/utilization/<hardware>__<workload>.yaml.
+    double utilization = node->get_attr<double>("ttsim_compute_utilization",
+                                                sys->compute_utilization);
+    if (utilization <= 0.0 || utilization > 1.0) {
+        return sys->compute_utilization;
+    }
+    return utilization;
+}
+
 void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
+    // Polaris path: COMP runtime comes from Polaris opstats (chakra_node_id).
+    // Network collectives still go through ASTRA-sim's NI.
+    if (this->sys->polaris_enabled) {
+        if (node->is_cpu_op()) {
+            throw std::runtime_error("Polaris is only available for GPU nodes");
+        }
+
+        WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
+        wlhd->node_id = node->id();
+
+        uint64_t runtime = 1ul;
+        if (this->sys->polaris_compute->has_timing(node->id())) {
+            runtime = this->sys->polaris_compute->get_runtime_ns(node->id());
+        } else if (this->sys->roofline_enabled) {
+            // Fallback for nodes Polaris did not annotate.
+            double num_ops = static_cast<double>(node->num_ops<uint64_t>(0ul));
+            double tensor_size =
+                static_cast<double>(node->tensor_size<uint64_t>(0ul));
+            if (tensor_size == 0) {
+                skip_invalid(node);
+                delete wlhd;
+                return;
+            }
+            // Same pricing as the pure-roofline path below, including the
+            // per-node derate and the SRAM/DRAM tier split when the node is
+            // tagged. Without the derate a node Polaris skipped would be the
+            // only one in the graph priced at the raw hardware peak.
+            runtime = roofline_comp_cost(sys, node, num_ops, tensor_size,
+                                         node_utilization(node))
+                          .runtime_ns;
+        } else if (node->runtime() != 0ul) {
+            runtime = node->runtime() * 1000;  // us -> ns
+        }
+
+        hw_resource->tics_gpu_ops += runtime;
+        sys->register_event(this, EventType::General, wlhd, runtime);
+        return;
+    }
+
     if (!this->sys->roofline_enabled) {
         throw std::runtime_error(
             "Roofline model is not enabled for non-replay comp");
@@ -247,22 +459,28 @@ void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
         return;
     }
 
-    WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
-    wlhd->node_id = node->id();
+    // Defaulted to 0 rather than left to throw: an ET that prices only the ops
+    // a real profile can calibrate is a legitimate input, so a node with no
+    // num_ops means "not priced", not "malformed". The Llama-70B prefill graph
+    // prices 9 of 50 ops in a layer and leaves the norms, typecasts and the
+    // softmax over a score tensor the real fused kernel never writes.
+    double num_ops = static_cast<double>(node->num_ops<uint64_t>(0ul));
+    double tensor_size = static_cast<double>(node->tensor_size<uint64_t>(0ul));
 
-    double num_ops = static_cast<double>(node->num_ops<uint64_t>());
-    double tensor_size = static_cast<double>(node->tensor_size<uint64_t>());
-
-    // if tensor_size is 0 during roofline mode, this is an invalid node
+    // if tensor_size is 0 during roofline mode, this is an invalid node. Most
+    // nodes of such a graph land here, so this is a hot path and must not leak
+    // the handler data -- hence the allocation below rather than above.
     if (tensor_size == 0) {
         skip_invalid(node);
         return;
     }
 
-    double operational_intensity = num_ops / tensor_size;
-    double perf = sys->roofline->get_perf(operational_intensity);
-    double elapsed_time = static_cast<double>(node->num_ops()) / perf;  // sec
-    uint64_t runtime = static_cast<uint64_t>(elapsed_time * 1e9);  // sec -> ns
+    WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
+    wlhd->node_id = node->id();
+
+    const RooflineCompCost cost = roofline_comp_cost(
+        sys, node, num_ops, tensor_size, node_utilization(node));
+    const uint64_t runtime = cost.runtime_ns;
     if (node->is_cpu_op()) {
         hw_resource->tics_cpu_ops += runtime;
     } else {
@@ -271,18 +489,20 @@ void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
     sys->register_event(this, EventType::General, wlhd, runtime);
 
     auto& op_stat = this->stats->get_operator_statistics(node->id());
-    op_stat.operation_intensity = operational_intensity;
-    op_stat.compute_utilization = perf / sys->peak_perf;
-    op_stat.memory_utilization =
-        (perf / operational_intensity) / sys->local_mem_bw;
-    op_stat.is_memory_bound = perf < sys->peak_perf;
+    op_stat.operation_intensity = cost.operational_intensity;
+    op_stat.compute_utilization = cost.perf / sys->peak_perf;
+    op_stat.memory_utilization = cost.memory_utilization;
+    op_stat.is_memory_bound = cost.memory_bound;
     LoggerFactory::get_logger("workload")
-        ->debug("operation_intensity={}, perf={}, elapsed_time={} "
-                "compute_utilization={} memory_utilization={} tensor_size={} "
+        ->debug("comp node={} name={} operation_intensity={}, perf={}, "
+                "runtime_ns={} two_tier={} compute_utilization={} "
+                "memory_utilization={} memory_bound={} tensor_size={} "
                 "num_ops={}",
-                operational_intensity, perf, elapsed_time,
+                node->id(), node->name(), cost.operational_intensity,
+                cost.perf, runtime, cost.two_tier,
                 op_stat.compute_utilization.value(),
-                op_stat.memory_utilization.value(), tensor_size, num_ops);
+                op_stat.memory_utilization.value(), cost.memory_bound,
+                tensor_size, num_ops);
 }
 
 void Workload::issue_comm(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
@@ -302,6 +522,22 @@ void Workload::issue_comm(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
 }
 
 void Workload::issue_coll_comm(
+    shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
+    // Fixed per-collective device cost (CCL launch / semaphore handshake).
+    // Charged before the collective enters the network so the dependency
+    // chain sees it as part of the op. Default 0 => straight through. H3 port.
+    if (sys->comm_op_overhead_ns > 0) {
+        WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
+        wlhd->node_id = node->id();
+        hw_resource->tics_gpu_comms += sys->comm_op_overhead_ns;
+        sys->register_event(this, EventType::CommOpOverheadFinished, wlhd,
+                            sys->comm_op_overhead_ns);
+        return;
+    }
+    start_coll_comm(node);
+}
+
+void Workload::start_coll_comm(
     shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
     const bool has_involve_dims = node->has_attr("involve_dims");
     std::vector<bool> involved_dims;
@@ -343,6 +579,17 @@ void Workload::issue_coll_comm(
     // TODO: comm_tag? which is used to distinguish two different collective in
     // same pg
     const auto comm_priority = node->comm_priority<uint32_t>();  // default 0u
+
+    // A collective over a single rank moves nothing; the stream generator
+    // would never finish it.
+    if (comm_group != nullptr && comm_group->involved_NPUs.size() <= 1) {
+        DataSet* fp = new DataSet(1);
+        fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+        collective_comm_node_id_map[fp->my_id] = node->id();
+        collective_comm_wrapper_map[fp->my_id] = fp;
+        sys->register_event(fp, EventType::General, nullptr, 1ul);
+        return;
+    }
 
     if (comm_type == ChakraCollectiveCommType::ALL_REDUCE) {
         DataSet* fp = sys->generate_all_reduce(comm_size, involved_dims,
@@ -450,6 +697,7 @@ void Workload::skip_invalid(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
                   static_cast<uint64_t>(node->type()));
     hw_resource->release(node);
     stats->record_end(node, Sys::boostedTick());
+    trace_node(node);
     if (this->sys->track_local_mem) {
         this->local_mem_usage_tracker->recordEnd(node, Sys::boostedTick());
     }
@@ -457,6 +705,16 @@ void Workload::skip_invalid(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
 
 void Workload::call(EventType event, CallData* data) {
     if (is_finished) {
+        return;
+    }
+
+    if (event == EventType::CommOpOverheadFinished) {
+        // Per-collective fixed cost elapsed; now issue the collective itself.
+        WorkloadLayerHandlerData* wlhd = (WorkloadLayerHandlerData*)data;
+        shared_ptr<Chakra::FeederV3::ETFeederNode> node =
+            et_feeder->lookupNode(wlhd->node_id);
+        delete wlhd;
+        start_coll_comm(node);
         return;
     }
 
@@ -479,6 +737,7 @@ void Workload::call(EventType event, CallData* data) {
 
         hw_resource->release(node);
         stats->record_end(node, Sys::boostedTick());
+        trace_node(node);
 
         // Calculate network bandwidth
         auto& op_stat = stats->get_operator_statistics(node_id);
@@ -520,6 +779,7 @@ void Workload::call(EventType event, CallData* data) {
 
             hw_resource->release(node);
             stats->record_end(node, Sys::boostedTick());
+            trace_node(node);
 
             // Calculate network bandwidth for point-to-point communications
             if (event == EventType::PacketSent ||
@@ -572,6 +832,9 @@ void Workload::report() {
                sys->id, curr_tick, curr_tick - hw_resource->tics_gpu_ops);
     stats->post_processing();
     stats->report();
+    if (node_trace) {
+        node_trace->flush();
+    }
     if (this->sys->track_local_mem) {
         this->local_mem_usage_tracker->buildMemoryTrace();
         this->local_mem_usage_tracker->buildMemoryTimeline();
@@ -599,7 +862,41 @@ CommunicatorGroup* Workload::extract_comm_group(
         return nullptr;
     }
 
-    int comm_group_id = std::stoi(comm_group_name);
+    // TTSIM mesh ETs use symbolic names (e.g. "tp_width_ar", "tp_height_ag").
+    // Prefer an exact named-group hit (handles H==W meshes where AR and AG
+    // share the same N). Fall back to pg_size membership for legacy JSON.
+    int comm_group_id = -1;
+    try {
+        comm_group_id = std::stoi(comm_group_name);
+    } catch (const std::exception&) {
+        auto named = named_comm_groups.find(comm_group_name);
+        if (named != named_comm_groups.end()) {
+            return named->second;
+        }
+        const int64_t want_size =
+            node->get_attr<int64_t>("pg_size", static_cast<int64_t>(0));
+        CommunicatorGroup* fallback = nullptr;
+        for (auto& kv : comm_groups) {
+            if (kv.second->get_position_in_group() < 0) {
+                continue;
+            }
+            if (want_size > 0 &&
+                static_cast<int64_t>(kv.second->involved_NPUs.size()) ==
+                    want_size) {
+                return kv.second;
+            }
+            if (fallback == nullptr) {
+                fallback = kv.second;
+            }
+        }
+        if (fallback != nullptr) {
+            return fallback;
+        }
+        if (comm_groups.find(1) != comm_groups.end()) {
+            return comm_groups[1];
+        }
+        return nullptr;
+    }
     if (comm_groups.find(comm_group_id) == comm_groups.end()) {
         LoggerFactory::get_logger("workload")
             ->critical(

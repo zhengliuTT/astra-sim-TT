@@ -65,6 +65,11 @@ Statistics::OperatorStatistics::OperatorType Statistics::OperatorStatistics::
     case ChakraNodeType::INVALID_NODE:
         stat_node_type = Statistics::OperatorStatistics::OperatorType::INVALID;
         break;
+    case ChakraNodeType::METADATA_NODE:
+        // Metadata is skipped by the workload after record_start; treat as
+        // INVALID so statistics do not abort on TTSIM mesh ETs.
+        stat_node_type = Statistics::OperatorStatistics::OperatorType::INVALID;
+        break;
     default:
         LoggerFactory::get_logger("statistics")
             ->critical("Invalid node_type, node.id={}, node.type={}",

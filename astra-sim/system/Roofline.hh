@@ -13,7 +13,11 @@ class Roofline {
     Roofline(double peak_perf);
     Roofline(double bandwidth, double peak_perf);
     void set_bandwidth(double bandwidth);
-    double get_perf(double operational_intensity);
+    // `utilization` scales the compute ceiling for THIS op. peak_perf stays the
+    // hardware constant, so a SKU projection moves peak_perf while the measured
+    // achievable fraction is supplied per call.
+    double get_perf(double operational_intensity, double utilization = 1.0);
+    double get_peak_perf() const;
 
   private:
     double bandwidth;

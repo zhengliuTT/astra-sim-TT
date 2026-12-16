@@ -194,6 +194,11 @@ namespace AstraSim {
         }
     }
 
+    bool CollectiveImplLookup::has_per_node_impl(uint64_t workload_node_id) const {
+        return per_node_custom_impl.find(static_cast<int>(workload_node_id)) !=
+               per_node_custom_impl.end();
+    }
+
     std::vector<CollectiveImpl*> CollectiveImplLookup::get_collective_impl(
         ComType comm_type,
         uint64_t workload_node_id,

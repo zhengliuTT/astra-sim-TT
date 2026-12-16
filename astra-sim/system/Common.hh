@@ -109,6 +109,9 @@ enum class EventType {
     StreamInit,
     CommProcessingFinished,
     CollectiveCommunicationFinished,
+    // Fixed per-collective device cost (Sys::comm_op_overhead_ns) elapsed;
+    // Workload then hands the collective itself to the system layer. H3 port.
+    CommOpOverheadFinished,
     CompFinished,
     MemLoadFinished,
     MemStoreFinished

@@ -14,6 +14,7 @@ LICENSE file in the root directory of this source tree.
 #include "astra-sim/system/CollectivePhase.hh"
 #include "astra-sim/system/CommunicatorGroup.hh"
 #include "astra-sim/system/MemBus.hh"
+#include "astra-sim/system/PolarisCompute.hh"
 #include "astra-sim/system/Roofline.hh"
 #include "astra-sim/system/UsageTracker.hh"
 #include "astra-sim/system/astraccl/CollectiveImplLookup.hh"
@@ -261,13 +262,51 @@ class Sys : public Callable {
     // roofline model
     bool roofline_enabled;
     double peak_perf;
+    // Fraction of peak_perf the roofline may actually hand a compute op
+    // (system JSON "compute-utilization", default 1.0). Keeps peak-perf a
+    // hardware constant so a SKU projection changes only that field, while
+    // the measured achievable fraction is carried here.
+    double compute_utilization;
     Roofline* roofline;
+    // Fixed per-operator device cost (ns) added on top of the roofline time
+    // for every compute node, and to every collective before it is issued.
+    // Models per-op launch / semaphore handshake / small-op inefficiency that
+    // `num_ops / perf` drives to zero. Default 0 => bit-identical results.
+    // Not applied to Polaris-timed nodes (Polaris already includes it).
+    // Ported from the H3 tree (astra-sim-TT-h3 @ 518bd51, Sys.hh); JSON keys
+    // "compute-op-overhead-ns" / "comm-op-overhead-ns".
+    uint64_t compute_op_overhead_ns;
+    uint64_t comm_op_overhead_ns;
+
+    // Polaris compute backend (COMP timings from Polaris opstats JSON)
+    bool polaris_enabled;
+    std::string polaris_opstats_path;
+    PolarisCompute* polaris_compute;
 
     // memory
     bool track_local_mem;
     std::string local_mem_trace_filename;
     double local_mem_bw;
     AstraRemoteMemoryAPI* remote_mem;
+
+    // On-chip SRAM tier for the two-tier roofline, ported from the H3 tree
+    // (astra-sim-TT-h3 @ 518bd51, Sys.hh / Workload.cc roofline_comp_runtime_ns).
+    // Only consulted when a COMP node carries BOTH `sram_bytes` and
+    // `dram_bytes` (stamped by the workload generator, or by
+    // examples/scripts/sram_place_et.py); every other node keeps the
+    // single-tier roofline over local_mem_bw, so untagged ETs are unaffected.
+    //   local_sram_bw        JSON "local-sram-bw", GB/s; stored as B/s.
+    //                        Default 0 disables the tier even on tagged ETs.
+    //   sram_size_mb         JSON "sram-size-mb". Capacity, informational to
+    //                        the C++ (the placer decides what fits); carried
+    //                        so the system JSON is the single source of truth.
+    //   sram_op_overhead_ns  JSON "sram-op-overhead-ns". Fixed per-op cost for
+    //                        an op whose traffic is entirely SRAM-resident
+    //                        (dram_bytes == 0), in place of
+    //                        compute_op_overhead_ns. Default 0.
+    double local_sram_bw;
+    double sram_size_mb;
+    uint64_t sram_op_overhead_ns;
 
     // memory bus
     MemBus* memBus;
@@ -327,9 +366,18 @@ class Sys : public Callable {
 
     // statistics
     bool trace_enabled;
+    // Optional per-node timing dump for one rank (system JSON
+    // "node-trace-file" / "node-trace-rank"): id,name,type,start_ns,end_ns.
+    std::string node_trace_file;
+    int node_trace_rank;
 
     // skip simulation for all nodes and use current duration
     bool replay_only;
+
+    // Allow one collective in flight per comm channel rather than per rank.
+    bool concurrent_comm_channels;
+    // Allow one COMP node in flight per memory tier rather than per rank.
+    bool concurrent_mem_channels;
 };
 
 }  // namespace AstraSim

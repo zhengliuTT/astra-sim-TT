@@ -47,8 +47,20 @@ void CommunicatorGroup::set_id(int id) {
 }
 
 CollectivePlan* CommunicatorGroup::get_collective_plan(ComType comm_type, uint64_t workload_node_id) {
-    if (comm_plans.find(comm_type) != comm_plans.end()) {
-        return comm_plans[comm_type];
+    // Cache per comm_type, except when this node has its own algorithm: two
+    // collectives of the same type in one group then need different plans, and
+    // sharing one silently gives every later collective the first one's
+    // schedule (with the half-ring schedules that means duplicate message tags
+    // on the same rank pair, whose completions mis-pair and abort the run with
+    // "Node N is not dependancy free or already taken/released").
+    const uint64_t plan_key_node =
+        generator->collective_impl_lookup->has_per_node_impl(workload_node_id)
+            ? workload_node_id
+            : 0;
+    const auto plan_key = std::make_pair(comm_type, plan_key_node);
+    const auto cached = comm_plans.find(plan_key);
+    if (cached != comm_plans.end()) {
+        return cached->second;
     }
 
     if (static_cast<uint64_t>(generator->total_nodes) == involved_NPUs.size()) {
@@ -58,10 +70,10 @@ CollectivePlan* CommunicatorGroup::get_collective_plan(ComType comm_type, uint64
             generator->collective_impl_lookup->get_collective_impl(comm_type, workload_node_id);
         std::vector<bool> dimensions_involved(10, true);
         bool should_be_removed = false;
-        comm_plans[comm_type] =
+        comm_plans[plan_key] =
             new CollectivePlan(logical_topology, collective_implementation,
                                dimensions_involved, should_be_removed);
-        return comm_plans[comm_type];
+        return comm_plans[plan_key];
     } else {
         std::vector<CollectiveImpl*> collective_implementation =
             generator->collective_impl_lookup->get_collective_impl(comm_type, workload_node_id);
@@ -70,19 +82,24 @@ CollectivePlan* CommunicatorGroup::get_collective_plan(ComType comm_type, uint64
             // (Custom collective always assumes 1 dimension).
             // The current logic requires that, for a comm group that is smaller than the whole cluster,
             // we reduce everything to one dimension since the logical dimension no longer matches/matters.
-            // TODO: Revisit whether the choice to override with Ring (instead of e.g. first dimension in list)
-            // was a good choice.
+            // When every dimension names the same algorithm (e.g. all "direct"), keep it; a mixed
+            // list has no single answer for a group that ignores dimensions, so fall back to Ring.
+            bool uniform = true;
+            for (CollectiveImpl* impl : collective_implementation) {
+                uniform = uniform && impl->type == collective_implementation.front()->type;
+            }
             collective_implementation = std::vector<CollectiveImpl*>{
-                new CollectiveImpl(CollectiveImplType::Ring)};
+                uniform ? collective_implementation.front()
+                        : new CollectiveImpl(CollectiveImplType::Ring)};
         }
         LogicalTopology* logical_topology = new RingTopology(
             RingTopology::Dimension::Local, generator->id, involved_NPUs);
         std::vector<bool> dimensions_involved(1, true);
         bool should_be_removed = true;
-        comm_plans[comm_type] =
+        comm_plans[plan_key] =
             new CollectivePlan(logical_topology, collective_implementation,
                                dimensions_involved, should_be_removed);
-        return comm_plans[comm_type];
+        return comm_plans[plan_key];
     }
     assert(false);
     return nullptr;

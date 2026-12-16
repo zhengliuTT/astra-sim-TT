@@ -44,6 +44,10 @@ class CollectiveImplLookup {
             BypassRule bypass_rule = BypassRule::NO_BYPASS
         );
 
+        // True when this workload node has its own algorithm, so two
+        // collectives of the same type in one group do not share a plan.
+        bool has_per_node_impl(uint64_t workload_node_id) const;
+
     private:
         // Map from Chakra node id (integer) to a custom algorithm identifier/filepath.
         // Populated from YAML file. The filename is specified in the system input with the key "per-node-custom-implementation".

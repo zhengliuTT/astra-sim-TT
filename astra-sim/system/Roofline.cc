@@ -20,6 +20,10 @@ void Roofline::set_bandwidth(double bandwidth) {
     this->bandwidth = bandwidth;
 }
 
-double Roofline::get_perf(double operational_intensity) {
-    return min(bandwidth * operational_intensity, peak_perf);
+double Roofline::get_perf(double operational_intensity, double utilization) {
+    return min(bandwidth * operational_intensity, peak_perf * utilization);
+}
+
+double Roofline::get_peak_perf() const {
+    return peak_perf;
 }

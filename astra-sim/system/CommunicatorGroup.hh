@@ -7,7 +7,9 @@ LICENSE file in the root directory of this source tree.
 #define __COMMUNICATOR_GROUP_HH__
 
 #include <assert.h>
+#include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "astra-sim/system/Common.hh"
@@ -33,7 +35,11 @@ class CommunicatorGroup {
     int id;
     int pos_in_group;
     Sys* generator;
-    std::map<ComType, CollectivePlan*> comm_plans;
+    // Keyed by (comm_type, node). `node` is 0 for the usual case where one plan
+    // serves every collective of a type in this group, and the workload node id
+    // when that node has a per-node custom algorithm, whose schedule (and, for
+    // the half-ring schedules, whose message tags) is specific to it.
+    std::map<std::pair<ComType, uint64_t>, CollectivePlan*> comm_plans;
 };
 
 }  // namespace AstraSim

@@ -6,6 +6,7 @@ LICENSE file in the root directory of this source tree.
 #ifndef __WORKLOAD_HH__
 #define __WORKLOAD_HH__
 
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -43,23 +44,37 @@ class Workload : public Callable {
     void issue_replay(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void issue_remote_mem(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void issue_comp(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
+    // Per-node achievable fraction of peak, falling back to the system JSON's
+    // compute-utilization. Shared by both roofline call sites.
+    double node_utilization(
+        std::shared_ptr<Chakra::FeederV3::ETFeederNode> node) const;
     void issue_comm(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void issue_coll_comm(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
+    // Actually hands the collective to the system layer; issue_coll_comm
+    // defers here after sys->comm_op_overhead_ns (if non-zero). H3 port.
+    void start_coll_comm(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void issue_send_comm(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void issue_recv_comm(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void skip_invalid(std::shared_ptr<Chakra::FeederV3::ETFeederNode> node);
     void call(EventType event, CallData* data);
     void fire();
+    // Appends one finished node to node_trace (no-op unless this rank traces).
+    void trace_node(const std::shared_ptr<Chakra::FeederV3::ETFeederNode>& node);
 
     // stats
     void report();
 
     Chakra::ETFeeder* et_feeder;
     std::unordered_map<int, CommunicatorGroup*> comm_groups;
+    // Symbolic process-group names from ET (e.g. "tp_width_ar") → the
+    // CommunicatorGroup containing this rank. Needed when multiple groups
+    // share the same size (e.g. TP16 4×4: AR and AG both N=4).
+    std::unordered_map<std::string, CommunicatorGroup*> named_comm_groups;
     HardwareResource* hw_resource;
     Sys* sys;
     Statistics* stats;
     std::unique_ptr<LocalMemUsageTracker> local_mem_usage_tracker;
+    std::unique_ptr<std::ofstream> node_trace;
     std::unordered_map<int, uint64_t> collective_comm_node_id_map;
     std::unordered_map<int, DataSet*> collective_comm_wrapper_map;
     bool is_finished;
