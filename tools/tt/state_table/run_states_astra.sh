@@ -7,6 +7,7 @@
 #   run_states_astra.sh [out dir]   default build/astra_htsim/build_tt_cosim/state_table_astra
 #   NOCSIM_PREFIX                   tt-nocsim's conda environment (default: $CONDA_PREFIX)
 #   SIZING, JOBS                    another sizing csv; parallel runs (default 24)
+#   CACHE                           op cache to use (default: tt-cosim's shared one)
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN=$ROOT/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware
@@ -18,7 +19,7 @@ export NOCSIM_PREFIX=${NOCSIM_PREFIX:-${CONDA_PREFIX:-}}
 [ -n "$NOCSIM_PREFIX" ] || { echo "run_states_astra: set NOCSIM_PREFIX to tt-nocsim's conda environment" >&2; exit 1; }
 PY=${PYTHON:-python3}
 
-n=$("$PY" "$ROOT/tools/tt/state_table/state_ets.py" make "$SIZING" "$OUT") || exit 1
+n=$("$PY" "$ROOT/tools/tt/state_table/state_ets.py" make "$SIZING" "$OUT" "${CACHE:-}") || exit 1
 
 one() {
   local d=$OUT/r$1

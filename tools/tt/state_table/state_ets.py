@@ -3,7 +3,7 @@
 each op's blocks split over the chunks as moe_expert splits them) as a chain of tt_op COMP nodes, one system config
 per fabric at the row's AICLK.
 
-  state_ets.py make <sizing.csv> <out dir>                 r<row>/layer.<rank>.et, r<row>/system_<fabric>.json
+  state_ets.py make <sizing.csv> <out dir> [op cache]      r<row>/layer.<rank>.et, r<row>/system_<fabric>.json
   state_ets.py collect <sizing.csv> <out dir> <results>    layer clocks per row and fabric from the timelines
 """
 import csv
@@ -41,13 +41,15 @@ def layer(row):
     return nodes
 
 
-def make(sizing, out):
+def make(sizing, out, cache=""):
     for i, row in rows(sizing):
         d = os.path.join(out, f"r{i}")
         write_chain(os.path.join(d, "layer"), layer(row), NPUS)
         for fab in FABRICS:
             cfg = dict(SYSTEM, **{"tt-cosim-aiclk-mhz": int(row["aiclk_mhz"]), "tt-cosim-fabric": fab,
                                   "tt-cosim-timeline": os.path.join(d, f"timeline_{fab}.csv")})
+            if cache:
+                cfg["tt-cosim-cache"] = os.path.abspath(cache)
             with open(os.path.join(d, f"system_{fab}.json"), "w") as f:
                 json.dump(cfg, f, indent=4)
     print(len(rows(sizing)))
