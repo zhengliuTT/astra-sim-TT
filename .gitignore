@@ -15,6 +15,7 @@ build/astra_analytical/result/
 build/astra_garnet/build/
 build/astra_garnet/result/
 build/astra_htsim/build/
+build/astra_htsim/build_tt_cosim/
 
 # Generated Chakra ET files
 *.eg
