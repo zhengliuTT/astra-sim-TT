@@ -168,6 +168,7 @@ Sys::Sys(int id,
     this->polaris_enabled = false;
     this->polaris_opstats_path = "";
     this->polaris_compute = nullptr;
+    this->tt_cosim = nullptr;
 
     this->remote_mem = remote_mem;
     this->remote_mem->set_sys(id, this);
@@ -277,6 +278,10 @@ Sys::Sys(int id,
 Sys::~Sys() {
     if (roofline_enabled) {
         delete this->roofline;
+    }
+    if (tt_cosim != nullptr) {
+        delete this->tt_cosim;
+        tt_cosim = nullptr;
     }
     if (polaris_enabled && polaris_compute != nullptr) {
         delete this->polaris_compute;
@@ -461,6 +466,39 @@ bool Sys::initialize_sys(string name) {
                           << e.what() << std::endl;
                 exit(1);
             }
+        }
+    }
+    if (j.contains("tt-cosim-enabled") && j["tt-cosim-enabled"] != 0) {
+        TTCosimCompute::Config c;
+        if (j.contains("tt-cosim-aiclk-mhz")) {
+            c.aiclk_mhz = j["tt-cosim-aiclk-mhz"].get<uint32_t>();
+        }
+        if (j.contains("tt-cosim-nocclk-mhz")) {
+            c.nocclk_mhz = j["tt-cosim-nocclk-mhz"].get<uint32_t>();
+        }
+        const std::pair<const char*, std::string*> strings[] = {
+            {"tt-cosim-fabric", &c.fabric},
+            {"tt-cosim-die", &c.die},
+            {"tt-cosim-noc", &c.noc},
+            {"tt-cosim-root", &c.root},
+            {"tt-cosim-nocsim-prefix", &c.nocsim_prefix},
+            {"tt-cosim-cache", &c.cache}};
+        for (const auto& s : strings) {
+            if (j.contains(s.first)) {
+                *s.second = j[s.first].get<std::string>();
+            }
+        }
+        try {
+            tt_cosim = new TTCosimCompute(c);
+            if (id == 0) {
+                std::cout << "[Sys] tt-cosim compute backend enabled ("
+                          << c.fabric << ", AICLK " << c.aiclk_mhz << " MHz)"
+                          << std::endl;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[Sys] Failed to initialize tt-cosim backend: "
+                      << e.what() << std::endl;
+            exit(1);
         }
     }
     this->trace_enabled = false;

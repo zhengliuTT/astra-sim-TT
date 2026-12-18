@@ -1,0 +1,19 @@
+{
+    "scheduling-policy": "LIFO",
+    "endpoint-delay": 10,
+    "active-chunks-per-dimension": 1,
+    "preferred-dataset-splits": 4,
+    "all-reduce-implementation": ["ring"],
+    "all-gather-implementation": ["ring"],
+    "reduce-scatter-implementation": ["ring"],
+    "all-to-all-implementation": ["ring"],
+    "collective-optimization": "localBWAware",
+    "local-mem-bw": 1600,
+    "boost-mode": 0,
+    "roofline-enabled": 0,
+    "peak-perf": 900,
+    "tt-cosim-enabled": 1,
+    "tt-cosim-aiclk-mhz": 1550,
+    "tt-cosim-nocclk-mhz": 1500,
+    "tt-cosim-fabric": "bank"
+}

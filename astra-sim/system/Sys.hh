@@ -15,6 +15,7 @@ LICENSE file in the root directory of this source tree.
 #include "astra-sim/system/CommunicatorGroup.hh"
 #include "astra-sim/system/MemBus.hh"
 #include "astra-sim/system/PolarisCompute.hh"
+#include "astra-sim/system/TTCosimCompute.hh"
 #include "astra-sim/system/Roofline.hh"
 #include "astra-sim/system/UsageTracker.hh"
 #include "astra-sim/system/astraccl/CollectiveImplLookup.hh"
@@ -282,6 +283,9 @@ class Sys : public Callable {
     bool polaris_enabled;
     std::string polaris_opstats_path;
     PolarisCompute* polaris_compute;
+
+    // tt-cosim compute backend (COMP nodes with tt_op: ttsim + tt-nocsim)
+    TTCosimCompute* tt_cosim;
 
     // memory
     bool track_local_mem;

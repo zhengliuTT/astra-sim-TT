@@ -1,0 +1,116 @@
+/******************************************************************************
+This source code is licensed under the MIT license found in the
+LICENSE file in the root directory of this source tree.
+*******************************************************************************/
+
+#ifndef __TT_COSIM_COMPUTE_HH__
+#define __TT_COSIM_COMPUTE_HH__
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+namespace AstraSim {
+
+/**
+ * tt-cosim compute backend: a COMP node's runtime from ttsim and tt-nocsim
+ * co-simulating it on a Tenstorrent die (ttsim's tt_op runner, one process per
+ * op signature, with the tt-nocsim fabric loaded).
+ *
+ * A node is priced when it carries the string attribute tt_op:
+ *   "matmul"   tt_blocks, tt_cols, tt_kt (output tiles and tiles along K),
+ *              tt_a_bits, tt_b_bits (16, 8 or 4), tt_b_mem ("l1", "l1_3d",
+ *              "hbm")
+ *   "eltwise"  tt_kernel (a Vector Unit kernel name), tt_vectors
+ *
+ * Results are kept per signature in memory and in an on-disk cache (key:
+ * signature, AICLK, NoC clock, fabric, die config and the two submodules'
+ * commits), shared by every Sys.
+ *
+ * System JSON:
+ *   "tt-cosim-enabled": 1
+ *   "tt-cosim-aiclk-mhz": 1550           "tt-cosim-nocclk-mhz": 1500
+ *   "tt-cosim-fabric": "bank" | "noc" | "int" (ttsim's internal NoC)
+ *   "tt-cosim-die": tt-nocsim config, relative to its submodule
+ *                   (configs/trizor/trizor_tzr6_c32_die.yaml)
+ *   "tt-cosim-noc": (configs/trizor/noc_trizor.yaml)
+ *   "tt-cosim-root": astra-sim-TT checkout (default: $TT_COSIM_ROOT, else
+ *                    the one this was built from)
+ *   "tt-cosim-nocsim-prefix": tt-nocsim's conda environment (default:
+ *                    $NOCSIM_PREFIX, else $CONDA_PREFIX)
+ *   "tt-cosim-cache": on-disk cache (build/astra_htsim/build_tt_cosim/
+ *                    op_cache.csv under the root)
+ */
+class TTCosimCompute {
+  public:
+    struct Config {
+        uint32_t aiclk_mhz = 1550;
+        uint32_t nocclk_mhz = 1500;
+        std::string fabric = "bank";
+        std::string die = "configs/trizor/trizor_tzr6_c32_die.yaml";
+        std::string noc = "configs/trizor/noc_trizor.yaml";
+        std::string root;
+        std::string nocsim_prefix;
+        std::string cache;
+    };
+
+    explicit TTCosimCompute(const Config& config);
+
+    // A runner argument for the op the node's tt_* attributes describe
+    // ("--matmul ..." or "--eltwise ..."), empty if it has no tt_op.
+    template <typename Node>
+    static std::string op_args(const Node& node);
+
+    // The op's runtime in nanoseconds at the configured AICLK.
+    uint64_t get_runtime_ns(const std::string& op_args);
+
+    uint32_t aiclk_mhz() const {
+        return config_.aiclk_mhz;
+    }
+    size_t runs() const {
+        return runs_;
+    }
+
+  private:
+    uint64_t run(const std::string& op_args) const;
+    void load_cache();
+
+    Config config_;
+    std::string key_suffix_;
+    size_t runs_ = 0;
+    static std::unordered_map<std::string, uint64_t> clocks_;
+    static bool cache_loaded_;
+};
+
+template <typename Node>
+std::string TTCosimCompute::op_args(const Node& node) {
+    if (!node->has_attr("tt_op")) {
+        return "";
+    }
+    const std::string op = node->template get_attr<std::string>("tt_op");
+    if (op == "matmul") {
+        return "--matmul " +
+               std::to_string(node->template get_attr<uint64_t>("tt_blocks")) +
+               "x" +
+               std::to_string(node->template get_attr<uint64_t>("tt_cols")) +
+               "x" + std::to_string(node->template get_attr<uint64_t>("tt_kt")) +
+               ":" +
+               std::to_string(node->template get_attr<uint64_t>("tt_a_bits")) +
+               ":" +
+               std::to_string(node->template get_attr<uint64_t>("tt_b_bits")) +
+               ":" + node->template get_attr<std::string>("tt_b_mem");
+    }
+    if (op == "eltwise") {
+        return "--eltwise " + node->template get_attr<std::string>("tt_kernel") +
+               ":" +
+               std::to_string(node->template get_attr<uint64_t>("tt_vectors"));
+    }
+    throw std::runtime_error("tt-cosim: node " + std::to_string(node->id()) +
+                             " has tt_op \"" + op +
+                             "\"; expected matmul or eltwise");
+}
+
+}  // namespace AstraSim
+
+#endif /* __TT_COSIM_COMPUTE_HH__ */

@@ -66,7 +66,7 @@ function compile_astrasim_htsim_as_debug() {
   cmake --build . --config=Debug -j "${NUM_THREADS:?}"
 }
 
-# ttsim (TZR6.C32 co-sim library and moe_expert) and the tt-nocsim fabric ttsim loads, from the submodules.
+# ttsim (TZR6.C32 co-sim library, moe_expert and tt_op) and the tt-nocsim fabric ttsim loads, from the submodules.
 # NOCSIM_PREFIX: the toolchain and dependency prefix tt-nocsim builds with (default: $CONDA_PREFIX).
 # SPARTA_BASE: a built Sparta checkout, map/sparta with release/ (default: the tt-nocsim submodule's extern/map/sparta).
 function compile_tt_cosim() {
@@ -90,7 +90,7 @@ function compile_tt_cosim() {
   cxx=$(ls "${prefix}"/bin/*-conda-linux-gnu-c++ | head -1)
 
   (cd "${ttsim}" && env -u LD_LIBRARY_PATH ./make.py "${ttsim}"/src/_out/tzr_c32_cosim/libttsim.so \
-    "${ttsim}"/tests/_out/moe_expert -j "${NUM_THREADS:?}")
+    "${ttsim}"/tests/_out/moe_expert "${ttsim}"/tests/_out/tt_op -j "${NUM_THREADS:?}")
 
   cmake -S "${nocsim}" -B "${TT_COSIM_DIR:?}"/tt-nocsim -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_PREFIX_PATH="${prefix}" -DCMAKE_CXX_COMPILER="${cxx}" \

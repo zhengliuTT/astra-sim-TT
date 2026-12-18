@@ -323,7 +323,10 @@ void Workload::issue(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
             (node->type() == ChakraNodeType::MEM_STORE_NODE)) {
             issue_remote_mem(node);
         } else if (node->type() == ChakraNodeType::COMP_NODE) {
-            if (this->sys->polaris_enabled) {
+            if (this->sys->tt_cosim != nullptr && node->has_attr("tt_op") &&
+                !node->is_cpu_op<bool>(false)) {
+                issue_comp(node);
+            } else if (this->sys->polaris_enabled) {
                 if (node->is_cpu_op<bool>(false)) {
                     issue_replay(node);
                 } else {
@@ -410,6 +413,24 @@ double Workload::node_utilization(
 }
 
 void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
+    // tt-cosim path: a node that describes its op by shape (tt_op) is timed by
+    // ttsim and tt-nocsim co-simulating it; the rest fall through to Polaris
+    // and the roofline.
+    if (this->sys->tt_cosim != nullptr) {
+        const std::string op = TTCosimCompute::op_args(node);
+        if (!op.empty()) {
+            WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
+            wlhd->node_id = node->id();
+            const uint64_t runtime = this->sys->tt_cosim->get_runtime_ns(op);
+            hw_resource->tics_gpu_ops += runtime;
+            sys->register_event(this, EventType::General, wlhd, runtime);
+            LoggerFactory::get_logger("workload")
+                ->debug("comp node={} name={} tt-cosim op=\"{}\" runtime_ns={}",
+                        node->id(), node->name(), op, runtime);
+            return;
+        }
+    }
+
     // Polaris path: COMP runtime comes from Polaris opstats (chakra_node_id).
     // Network collectives still go through ASTRA-sim's NI.
     if (this->sys->polaris_enabled) {
