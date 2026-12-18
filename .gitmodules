@@ -22,3 +22,11 @@
 [submodule "extern/polaris"]
 	path = extern/polaris
 	url = git@github.com:tenstorrent/polaris.git
+[submodule "extern/compute_backend/ttsim"]
+	path = extern/compute_backend/ttsim
+	url = git@github.com:tenstorrent/ttsim-private.git
+	branch = zl/cosim
+[submodule "extern/noc_backend/tt-nocsim"]
+	path = extern/noc_backend/tt-nocsim
+	url = git@aus-gitlab.local.tenstorrent.com:arch/tt-nocsim.git
+	branch = zl/cosim
