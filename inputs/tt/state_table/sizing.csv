@@ -1,0 +1,9 @@
+state,point,aiclk_mhz,chunks,bytes,out_bytes,cycles,weights_l1,noc_workload,users,policy,ops
+S0,Ladder layer prefill,1550,5,76800,76800,105256,2477248,prefill,342,pf,14x4x32:16:4:hbm;8x4x56:16:4:hbm
+S0,EP24+CP24 prefill,1550,5,458240,458240,262980,2241328,ep24,2048,pf,228x1x24:16:16:hbm;72x4x19:16:16:hbm
+S1,Ladder layer u1,1550,1,256,256,13054,580608,layer,1,base,7x1x12:16:4:hbm;1x1x1:16:4:hbm;7x1x12:16:4:l1_3d;7x2x12:16:4:l1_3d;3x4x14:16:4:hbm;1x1x1:16:4:hbm;3x4x14:16:4:l1_3d;6x4x14:16:4:l1_3d
+S1,Ladder layer u4,1550,1,1024,1024,43289,2515968,layer,4,base,7x2x22:16:4:hbm;1x1x1:16:4:hbm;7x2x26:16:4:l1_3d;7x4x24:16:4:l1_3d;11x2x28:16:4:hbm;1x1x1:16:4:hbm;13x2x28:16:4:l1_3d;12x4x28:16:4:l1_3d
+S2A,Ladder tray u32,1550,5,7680,7680,43846,2478176,tray,32,prefetch,7x4x20:16:4:l1_3d;1x1x1:16:4:l1_3d;7x2x24:16:4:l1_3d;7x4x32:16:4:l1_3d;10x4x28:16:4:l1_3d;1x1x1:16:4:l1_3d;6x4x28:16:4:l1_3d;8x4x56:16:4:l1_3d
+S2A,EP192 prefetch u32,1550,1,21504,7168,4200,387072,ep192,32,prefetch,14x1x4:16:4:l1_3d;14x1x4:16:4:l1_3d;4x4x7:16:4:l1_3d;4x4x7:16:4:l1_3d
+S2B,EP192 flat u64,1000,1,43008,14336,6863,193536,ep192,64,base,21x1x4:16:4:hbm;21x1x4:16:4:l1_3d;6x4x7:16:4:hbm;6x4x7:16:4:l1_3d
+S2B,EP192 flat u128,1000,1,86016,28672,13103,193536,ep192,128,base,42x1x4:16:4:hbm;42x1x4:16:4:l1_3d;12x4x7:16:4:hbm;12x4x7:16:4:l1_3d

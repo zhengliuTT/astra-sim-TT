@@ -1,0 +1,20 @@
+# tt-nocsim's toolchain and dependencies for build/astra_htsim/build.sh --tt-cosim (NOCSIM_PREFIX):
+#   conda env create -f environment.yml && export NOCSIM_PREFIX=$(conda info --base)/envs/nocsim
+# Sparta (SPARTA_BASE) is built separately: tt-nocsim's extern/map/sparta, release/.
+name: nocsim
+channels:
+  - conda-forge
+dependencies:
+  - cmake
+  - make
+  - cxx-compiler
+  - boost-cpp
+  - yaml-cpp
+  - hdf5
+  - sqlite
+  - rapidjson
+  - zlib
+  - python=3.11
+  - pyyaml
+  - gxx=11
+  - gcc=11
