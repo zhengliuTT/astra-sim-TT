@@ -374,7 +374,10 @@ void Workload::issue_replay(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
     WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
     wlhd->node_id = node->id();
     uint64_t runtime = 1ul;
-    if (node->runtime() != 0ul) {
+    if (node->has_attr("duration_ns")) {
+        // finer than chakra's microseconds
+        runtime = std::max<uint64_t>(node->get_attr<uint64_t>("duration_ns", 1ul), 1ul);
+    } else if (node->runtime() != 0ul) {
         // chakra runtimes are in microseconds and we should convert it into
         // nanoseconds
         runtime = node->runtime() * 1000;
@@ -421,11 +424,11 @@ void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
         if (!op.empty()) {
             WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
             wlhd->node_id = node->id();
-            uint64_t clocks = 0;
+            TTCosimCompute::OpStats stats;
             const uint64_t runtime =
-                this->sys->tt_cosim->get_runtime_ns(op, &clocks);
+                this->sys->tt_cosim->get_runtime_ns(op, &stats);
             this->sys->tt_cosim->record(sys->id, node->id(), node->name(), op,
-                                        Sys::boostedTick(), runtime, clocks);
+                                        Sys::boostedTick(), runtime, stats);
             hw_resource->tics_gpu_ops += runtime;
             sys->register_event(this, EventType::General, wlhd, runtime);
             LoggerFactory::get_logger("workload")

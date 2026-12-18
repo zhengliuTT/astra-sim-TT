@@ -34,6 +34,22 @@ def _attr(name, value):
     return AttributeProto(name=name, string_val=value)
 
 
+def write_graph(prefix, nodes, npus):
+    """nodes: (id, name, attrs, deps) on every rank, COMP nodes: tt_op ones priced by tt-cosim, the rest replayed
+    (duration_ns; is_cpu_op True to run beside the GPU's, one at a time)."""
+    os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)
+    for rank in range(npus):
+        with open(f"{prefix}.{rank}.et", "wb") as f:
+            encodeMessage(f, GlobalMetadata(version="0.0.4"))
+            for nid, name, attrs, deps in nodes:
+                n = Node(id=nid, name=name, type=COMP_NODE)
+                n.data_deps.extend(deps)
+                attrs = dict({"is_cpu_op": False}, **attrs)
+                for k, v in attrs.items():
+                    n.attr.append(_attr(k, v))
+                encodeMessage(f, n)
+
+
 def write_chain(prefix, nodes, npus):
     """nodes: (name, attrs, duration_micros) run one after another on every rank; attrs without tt_op replay."""
     os.makedirs(os.path.dirname(os.path.abspath(prefix)), exist_ok=True)

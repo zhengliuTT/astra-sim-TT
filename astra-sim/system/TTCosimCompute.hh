@@ -27,7 +27,10 @@ namespace AstraSim {
  *
  * Results are kept per signature in memory and in an on-disk cache (key:
  * signature, AICLK, NoC clock, fabric, die config and the two submodules'
- * commits), shared by every Sys.
+ * commits), shared by every Sys. A result is the op's clocks, its engine's
+ * busy cycles (Uno's math or the Vector Units'), the bytes its tile read from
+ * HBM (with an HBM hub; else 0) and the bytes its streams moved through L1
+ * (bank fabric; else 0).
  *
  * System JSON:
  *   "tt-cosim-enabled": 1
@@ -65,6 +68,13 @@ class TTCosimCompute {
         std::string hbm_hub;
     };
 
+    struct OpStats {
+        uint64_t clocks = 0;
+        uint64_t busy = 0;
+        uint64_t hbm_bytes = 0;
+        uint64_t l1_bytes = 0;
+    };
+
     explicit TTCosimCompute(const Config& config);
 
     // A runner argument for the op the node's tt_* attributes describe
@@ -74,12 +84,12 @@ class TTCosimCompute {
 
     // The op's runtime in nanoseconds at the configured AICLK.
     uint64_t get_runtime_ns(const std::string& op_args,
-                            uint64_t* clocks = nullptr);
+                            OpStats* stats = nullptr);
 
     // A timeline line for a node priced at start_ns, if a timeline is set.
     void record(int rank, uint64_t node_id, const std::string& name,
                 const std::string& op_args, uint64_t start_ns,
-                uint64_t runtime_ns, uint64_t clocks);
+                uint64_t runtime_ns, const OpStats& stats);
 
     uint32_t aiclk_mhz() const {
         return config_.aiclk_mhz;
@@ -89,13 +99,13 @@ class TTCosimCompute {
     }
 
   private:
-    uint64_t run(const std::string& op_args) const;
+    OpStats run(const std::string& op_args) const;
     void load_cache();
 
     Config config_;
     std::string key_suffix_;
     size_t runs_ = 0;
-    static std::unordered_map<std::string, uint64_t> clocks_;
+    static std::unordered_map<std::string, OpStats> stats_;
     static bool cache_loaded_;
     static std::unordered_map<std::string, std::FILE*> timelines_;
 };

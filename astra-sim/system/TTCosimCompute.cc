@@ -15,7 +15,7 @@ LICENSE file in the root directory of this source tree.
 
 namespace AstraSim {
 
-std::unordered_map<std::string, uint64_t> TTCosimCompute::clocks_;
+std::unordered_map<std::string, TTCosimCompute::OpStats> TTCosimCompute::stats_;
 bool TTCosimCompute::cache_loaded_ = false;
 std::unordered_map<std::string, std::FILE*> TTCosimCompute::timelines_;
 
@@ -62,6 +62,24 @@ std::string commit(const std::string& dir) {
         throw std::runtime_error("tt-cosim: no git commit for " + dir);
     }
     return out;
+}
+
+// The line of the runner's output that starts with `prefix`, empty if none.
+std::string line_of(const std::string& out, const std::string& prefix) {
+    const size_t at = out.find(prefix);
+    if (at == std::string::npos) {
+        return "";
+    }
+    return out.substr(at, out.find('\n', at + 1) - at);
+}
+
+// The number after `field` in the runner's output, 0 if it is not there.
+uint64_t field_of(const std::string& out, const std::string& field) {
+    const size_t at = out.find(field);
+    if (at == std::string::npos) {
+        return 0;
+    }
+    return std::strtoull(out.c_str() + at + field.size(), nullptr, 10);
 }
 
 }  // namespace
@@ -114,40 +132,50 @@ void TTCosimCompute::load_cache() {
         return;
     }
     cache_loaded_ = true;
+    // key,clocks,busy,hbm_bytes,l1_bytes; lines without the stats are older
+    // results and run again
     std::ifstream in(config_.cache);
     std::string line;
     while (std::getline(in, line)) {
-        const size_t comma = line.rfind(',');
-        if (comma != std::string::npos) {
-            clocks_[line.substr(0, comma)] =
-                std::stoull(line.substr(comma + 1));
+        const size_t comma = line.find(',');
+        if (comma == std::string::npos) {
+            continue;
+        }
+        std::istringstream fields(line.substr(comma + 1));
+        OpStats s;
+        char c1 = 0, c2 = 0, c3 = 0;
+        if (fields >> s.clocks >> c1 >> s.busy >> c2 >> s.hbm_bytes >> c3 >>
+                s.l1_bytes &&
+            c1 == ',' && c2 == ',' && c3 == ',') {
+            stats_[line.substr(0, comma)] = s;
         }
     }
 }
 
 uint64_t TTCosimCompute::get_runtime_ns(const std::string& op_args,
-                                        uint64_t* clocks_out) {
+                                        OpStats* stats_out) {
     const std::string key = op_args + key_suffix_;
-    auto it = clocks_.find(key);
-    uint64_t clocks;
-    if (it != clocks_.end()) {
-        clocks = it->second;
+    auto it = stats_.find(key);
+    OpStats s;
+    if (it != stats_.end()) {
+        s = it->second;
     } else {
-        clocks = run(op_args);
+        s = run(op_args);
         runs_++;
-        clocks_[key] = clocks;
+        stats_[key] = s;
         std::ofstream out(config_.cache, std::ios::app);
-        out << key << "," << clocks << "\n";
+        out << key << "," << s.clocks << "," << s.busy << "," << s.hbm_bytes
+            << "," << s.l1_bytes << "\n";
     }
-    if (clocks_out != nullptr) {
-        *clocks_out = clocks;
+    if (stats_out != nullptr) {
+        *stats_out = s;
     }
-    return (clocks * 1000 + config_.aiclk_mhz - 1) / config_.aiclk_mhz;
+    return (s.clocks * 1000 + config_.aiclk_mhz - 1) / config_.aiclk_mhz;
 }
 
 void TTCosimCompute::record(int rank, uint64_t node_id, const std::string& name,
                             const std::string& op_args, uint64_t start_ns,
-                            uint64_t runtime_ns, uint64_t clocks) {
+                            uint64_t runtime_ns, const OpStats& stats) {
     if (config_.timeline.empty()) {
         return;
     }
@@ -159,23 +187,27 @@ void TTCosimCompute::record(int rank, uint64_t node_id, const std::string& name,
                                      config_.timeline);
         }
         std::fprintf(f, "rank,node_id,name,op,start_ns,end_ns,runtime_ns,"
-                        "clocks,aiclk_mhz,fabric\n");
+                        "clocks,aiclk_mhz,fabric,busy,hbm_bytes,l1_bytes\n");
     }
     std::string quoted = "\"";
     for (char c : name) {
         quoted += (c == '"') ? std::string("\"\"") : std::string(1, c);
     }
     quoted += "\"";
-    std::fprintf(f, "%d,%llu,%s,%s,%llu,%llu,%llu,%llu,%u,%s\n", rank,
-                 static_cast<unsigned long long>(node_id), quoted.c_str(),
-                 op_args.c_str(), static_cast<unsigned long long>(start_ns),
+    std::fprintf(f, "%d,%llu,%s,%s,%llu,%llu,%llu,%llu,%u,%s,%llu,%llu,%llu\n",
+                 rank, static_cast<unsigned long long>(node_id),
+                 quoted.c_str(), op_args.c_str(),
+                 static_cast<unsigned long long>(start_ns),
                  static_cast<unsigned long long>(start_ns + runtime_ns),
                  static_cast<unsigned long long>(runtime_ns),
-                 static_cast<unsigned long long>(clocks), config_.aiclk_mhz,
-                 config_.fabric.c_str());
+                 static_cast<unsigned long long>(stats.clocks),
+                 config_.aiclk_mhz, config_.fabric.c_str(),
+                 static_cast<unsigned long long>(stats.busy),
+                 static_cast<unsigned long long>(stats.hbm_bytes),
+                 static_cast<unsigned long long>(stats.l1_bytes));
 }
 
-uint64_t TTCosimCompute::run(const std::string& op_args) const {
+TTCosimCompute::OpStats TTCosimCompute::run(const std::string& op_args) const {
     for (char c : op_args) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == ' ' ||
               c == '-' || c == ':' || c == '_')) {
@@ -219,7 +251,14 @@ uint64_t TTCosimCompute::run(const std::string& op_args) const {
                                  std::to_string(status) + "): " +
                                  out.substr(out.size() > 2000 ? out.size() - 2000 : 0));
     }
-    return std::stoull(out.substr(at + 8));
+    // An HBM hub request is hbm_stream_lanes (4) 64-byte lines; an L1 bank
+    // word is 16 bytes (tt-nocsim's L1BankModel::WORD_BYTES).
+    OpStats s;
+    s.clocks = std::stoull(out.substr(at + 8));
+    s.busy = field_of(out, "\nbusy ");
+    s.hbm_bytes = 256 * field_of(line_of(out, "\nhbm_hub "), " requests=");
+    s.l1_bytes = 16 * field_of(line_of(out, "\nl1_bank "), " stream_words=");
+    return s;
 }
 
 }  // namespace AstraSim
