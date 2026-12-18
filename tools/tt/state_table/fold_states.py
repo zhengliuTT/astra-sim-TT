@@ -27,7 +27,8 @@ def main(results, sizing, states, out_path):
         out.append(dict(state=b["state"], point=p, aiclk_mhz=mhz, step_us=round(step, 1), step_noc_us=round(step_noc, 1),
                         bank_stall_us_layer=round(stall, 3), step_cosim_us=round(new, 1),
                         step_cosim_pct=round(100 * (new / step - 1), 1),
-                        hbm_pct=round(float(b["hbm_pct"]) * k, 1), l1_pct=round(L1[p] * k, 1),
+                        hbm_pct=round(float(b["hbm_pct"]) * k, 1),
+                        l1_pct=round((float(b["l1_bw_pct"]) if b.get("l1_bw_pct") else L1[p]) * k, 1),
                         fpu_pct=round(float(b["fpu_pct"]) * k, 1), sfpu_pct=round(float(b["sfpu_pct"]) * k, 1),
                         noc_mean_pct=round(float(b["noc_mean_pct"]) * k, 2)))
     with open(out_path, "w", newline="") as fh:

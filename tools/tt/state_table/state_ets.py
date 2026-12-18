@@ -5,6 +5,8 @@ per fabric at the row's AICLK.
 
   state_ets.py make <sizing.csv> <out dir> [op cache]      r<row>/layer.<rank>.et, r<row>/system_<fabric>.json
   state_ets.py collect <sizing.csv> <out dir> <results>    layer clocks per row and fabric from the timelines
+
+  HBM_HUB=<Trizor cluster config, relative to tt-nocsim>   also the fabric "hub": bank with each tile's HBM hub
 """
 import csv
 import json
@@ -14,7 +16,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from tt_et import parse_op, write_chain  # noqa: E402
 
-FABRICS = ("int", "noc", "bank")
+HBM_HUB = os.environ.get("HBM_HUB", "")
+FABRICS = ("int", "noc", "bank") + (("hub",) if HBM_HUB else ())
 NPUS = 4
 SYSTEM = {
     "scheduling-policy": "LIFO", "endpoint-delay": 10, "active-chunks-per-dimension": 1,
@@ -46,8 +49,11 @@ def make(sizing, out, cache=""):
         d = os.path.join(out, f"r{i}")
         write_chain(os.path.join(d, "layer"), layer(row), NPUS)
         for fab in FABRICS:
-            cfg = dict(SYSTEM, **{"tt-cosim-aiclk-mhz": int(row["aiclk_mhz"]), "tt-cosim-fabric": fab,
+            cfg = dict(SYSTEM, **{"tt-cosim-aiclk-mhz": int(row["aiclk_mhz"]),
+                                  "tt-cosim-fabric": "bank" if fab == "hub" else fab,
                                   "tt-cosim-timeline": os.path.join(d, f"timeline_{fab}.csv")})
+            if fab == "hub":
+                cfg["tt-cosim-hbm-hub"] = HBM_HUB
             if cache:
                 cfg["tt-cosim-cache"] = os.path.abspath(cache)
             with open(os.path.join(d, f"system_{fab}.json"), "w") as f:

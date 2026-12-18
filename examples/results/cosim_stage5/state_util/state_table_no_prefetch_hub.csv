@@ -1,0 +1,9 @@
+state,workload_regime,scenario,aiclk_ghz,step_increase_pct,hbm_pct,l1_pct,fpu_pct,sfpu_pct,noc_pct
+S0,Prefill,Ladder layer,1.55,1.2,73.0,20.7,38.9,13.9,0.67
+S0,Prefill,EP24+CP24,1.55,2.3,43.1,27.4,27.6,23.4,1.06
+S1,L1-bound decode,"Ladder layer, 1 user per SiP",1.55,16.8,28.7,29.1,51.2,11.4,0.05
+S1,L1-bound decode,"Ladder layer, 4 users per SiP",1.55,20.2,48.8,31.6,62.4,11.9,0.10
+S2A,No-prefetch decode,"Ladder tray, 32 users per SiP",1.55,4.9,52.6,16.4,45.9,16.0,0.40
+S2A,No-prefetch decode,"EP192, 32 users per SiP",1.55,6.3,45.8,9.4,20.7,17.1,0.76
+S2B,HBM-bound decode,"EP192 flat, 64 users per SiP",1.00,7.5,38.5,14.9,32.6,35.6,1.11
+S2B,HBM-bound decode,"EP192 flat, 128 users per SiP",1.00,6.3,28.1,17.9,38.1,41.4,1.31

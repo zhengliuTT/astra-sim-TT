@@ -6,8 +6,10 @@
 # Build first: build/astra_htsim/build.sh --tt-cosim and build/astra_analytical/build.sh.
 #   run_states_astra.sh [out dir]   default build/astra_htsim/build_tt_cosim/state_table_astra
 #   NOCSIM_PREFIX                   tt-nocsim's conda environment (default: $CONDA_PREFIX)
-#   SIZING, JOBS                    another sizing csv; parallel runs (default 24)
+#   SIZING, STATES, JOBS            another sizing csv and its baseline states; parallel runs (default 24)
 #   CACHE                           op cache to use (default: tt-cosim's shared one)
+#   HBM_HUB                         also the fabric "hub", bank with the tiles' HBM hubs on this Trizor cluster config
+#                                   (configs/trizor/cluster/neo_cluster.yaml; a build with DRAMSYS_PREFIX)
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN=$ROOT/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware
@@ -29,10 +31,11 @@ one() {
   echo "r$1_$2 exit $?"
 }
 export -f one
-export OUT ROOT BIN
+export OUT ROOT BIN HBM_HUB=${HBM_HUB:-}
 
-for i in $(seq 1 "$n"); do for f in int noc bank; do echo "$i $f"; done; done | xargs -P "${JOBS:-24}" -n 2 bash -c 'one "$0" "$1"'
+for i in $(seq 1 "$n"); do for f in int noc bank ${HBM_HUB:+hub}; do echo "$i $f"; done; done |
+  xargs -P "${JOBS:-24}" -n 2 bash -c 'one "$0" "$1"'
 
 "$PY" "$ROOT/tools/tt/state_table/state_ets.py" collect "$SIZING" "$OUT" "$OUT/results.csv" || exit 1
 "$PY" "$ROOT/tools/tt/state_table/fold_states.py" "$OUT/results.csv" "$SIZING" \
-  "$ROOT/inputs/tt/state_table/aiclk_states.csv" "$OUT/state_table.csv"
+  "${STATES:-$ROOT/inputs/tt/state_table/aiclk_states.csv}" "$OUT/state_table.csv"

@@ -1,0 +1,33 @@
+row,state,point,aiclk_mhz,fabric,clocks,ops,layer_ns
+1,S0,Ladder layer prefill,1550,int,68610,10,44268
+1,S0,Ladder layer prefill,1550,noc,68610,10,44268
+1,S0,Ladder layer prefill,1550,bank,68610,10,44268
+1,S0,Ladder layer prefill,1550,hub,68610,10,44268
+2,S0,EP24+CP24 prefill,1550,int,725713,10,468206
+2,S0,EP24+CP24 prefill,1550,noc,725713,10,468206
+2,S0,EP24+CP24 prefill,1550,bank,725713,10,468206
+2,S0,EP24+CP24 prefill,1550,hub,725713,10,468206
+3,S1,Ladder layer u1,1550,int,12607,8,8136
+3,S1,Ladder layer u1,1550,noc,12607,8,8136
+3,S1,Ladder layer u1,1550,bank,13733,8,8863
+3,S1,Ladder layer u1,1550,hub,13733,8,8863
+4,S1,Ladder layer u4,1550,int,43274,8,27923
+4,S1,Ladder layer u4,1550,noc,43274,8,27923
+4,S1,Ladder layer u4,1550,bank,47041,8,30353
+4,S1,Ladder layer u4,1550,hub,47041,8,30353
+5,S2A,Ladder tray u32 no-prefetch,1550,int,62040,8,40029
+5,S2A,Ladder tray u32 no-prefetch,1550,noc,62040,8,40029
+5,S2A,Ladder tray u32 no-prefetch,1550,bank,63137,8,40737
+5,S2A,Ladder tray u32 no-prefetch,1550,hub,63137,8,40737
+6,S2A,EP192 no-prefetch u32,1550,int,5614,4,3624
+6,S2A,EP192 no-prefetch u32,1550,noc,5614,4,3624
+6,S2A,EP192 no-prefetch u32,1550,bank,6004,4,3875
+6,S2A,EP192 no-prefetch u32,1550,hub,6004,4,3875
+7,S2B,EP192 flat u64,1000,int,6651,4,6651
+7,S2B,EP192 flat u64,1000,noc,6651,4,6651
+7,S2B,EP192 flat u64,1000,bank,7785,4,7785
+7,S2B,EP192 flat u64,1000,hub,7785,4,7785
+8,S2B,EP192 flat u128,1000,int,12891,4,12891
+8,S2B,EP192 flat u128,1000,noc,12891,4,12891
+8,S2B,EP192 flat u128,1000,bank,15398,4,15398
+8,S2B,EP192 flat u128,1000,hub,15398,4,15398
