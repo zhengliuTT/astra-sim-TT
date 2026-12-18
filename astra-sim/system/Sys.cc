@@ -483,7 +483,8 @@ bool Sys::initialize_sys(string name) {
             {"tt-cosim-root", &c.root},
             {"tt-cosim-nocsim-prefix", &c.nocsim_prefix},
             {"tt-cosim-cache", &c.cache},
-            {"tt-cosim-timeline", &c.timeline}};
+            {"tt-cosim-timeline", &c.timeline},
+            {"tt-cosim-hbm-hub", &c.hbm_hub}};
         for (const auto& s : strings) {
             if (j.contains(s.first)) {
                 *s.second = j[s.first].get<std::string>();

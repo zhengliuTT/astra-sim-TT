@@ -44,6 +44,11 @@ namespace AstraSim {
  *                    op_cache.csv under the root)
  *   "tt-cosim-timeline": per-op timeline CSV, one line per priced node of
  *                    every rank (default: none)
+ *   "tt-cosim-hbm-hub": Trizor cluster config, relative to the tt-nocsim
+ *                    submodule (configs/trizor/cluster/neo_cluster.yaml):
+ *                    each tile gets its HBM hub on DRAMSys and an op's B
+ *                    stream from HBM is timed on it (bank or noc fabric, a
+ *                    fabric built with DRAMSYS_PREFIX; default: none)
  */
 class TTCosimCompute {
   public:
@@ -57,6 +62,7 @@ class TTCosimCompute {
         std::string nocsim_prefix;
         std::string cache;
         std::string timeline;
+        std::string hbm_hub;
     };
 
     explicit TTCosimCompute(const Config& config);

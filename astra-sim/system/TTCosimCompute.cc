@@ -91,10 +91,18 @@ TTCosimCompute::TTCosimCompute(const Config& config) : config_(config) {
             "tt-cosim: set tt-cosim-nocsim-prefix or NOCSIM_PREFIX to "
             "tt-nocsim's conda environment");
     }
+    if (!config_.hbm_hub.empty() && config_.fabric == "int") {
+        throw std::runtime_error(
+            "tt-cosim-hbm-hub needs the bank or noc fabric");
+    }
     std::ostringstream k;
     k << "|aiclk=" << config_.aiclk_mhz << "|nocclk=" << config_.nocclk_mhz
       << "|fabric=" << config_.fabric << "|die=" << config_.die
-      << "|noc=" << config_.noc
+      << "|noc=" << config_.noc;
+    if (!config_.hbm_hub.empty()) {
+        k << "|hbm_hub=" << config_.hbm_hub;
+    }
+    k
       << "|ttsim=" << commit(config_.root + "/extern/compute_backend/ttsim")
       << "|nocsim=" << commit(config_.root + "/extern/noc_backend/tt-nocsim");
     key_suffix_ = k.str();
@@ -191,6 +199,9 @@ uint64_t TTCosimCompute::run(const std::string& op_args) const {
                             ";nocclk=" + std::to_string(config_.nocclk_mhz);
         if (config_.fabric == "bank") {
             fargs += ";arg=-p;arg=top.l1_endpoint*.params.l1_bank_model;arg=qsr";
+        }
+        if (!config_.hbm_hub.empty()) {
+            fargs += ";hbm_hub=" + nocsim + "/" + config_.hbm_hub;
         }
         cmd += " --noc-fabric " +
                quote(config_.root +

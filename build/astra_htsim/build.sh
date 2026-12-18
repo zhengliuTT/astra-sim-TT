@@ -69,6 +69,8 @@ function compile_astrasim_htsim_as_debug() {
 # ttsim (TZR6.C32 co-sim library, moe_expert and tt_op) and the tt-nocsim fabric ttsim loads, from the submodules.
 # NOCSIM_PREFIX: the toolchain and dependency prefix tt-nocsim builds with (default: $CONDA_PREFIX).
 # SPARTA_BASE: a built Sparta checkout, map/sparta with release/ (default: the tt-nocsim submodule's extern/map/sparta).
+# DRAMSYS_PREFIX: an out-of-tree build of the tt-nocsim submodule's DRAMSys (trizor/hbm4); builds the fabric with the
+# tiles' HBM hubs (tt-cosim-hbm-hub). Default: none.
 function compile_tt_cosim() {
   local ttsim="${PROJECT_DIR:?}"/extern/compute_backend/ttsim
   local nocsim="${PROJECT_DIR:?}"/extern/noc_backend/tt-nocsim
@@ -86,6 +88,14 @@ function compile_tt_cosim() {
     echo "tt-cosim: set SPARTA_BASE to a built Sparta checkout (map/sparta with release/libsparta.a)"
     exit 1
   fi
+  local hub=(-DTT_NOCSIM_ENABLE_HBM_HUB=OFF)
+  if [[ -n "${DRAMSYS_PREFIX:-}" ]]; then
+    if [[ ! -f "${DRAMSYS_PREFIX}"/lib/libdramsys.so ]]; then
+      echo "tt-cosim: no lib/libdramsys.so under DRAMSYS_PREFIX=${DRAMSYS_PREFIX}"
+      exit 1
+    fi
+    hub=(-DTT_NOCSIM_ENABLE_HBM_HUB=ON -DTT_NOCSIM_DRAMSYS_PREFIX="${DRAMSYS_PREFIX}")
+  fi
   local cxx
   cxx=$(ls "${prefix}"/bin/*-conda-linux-gnu-c++ | head -1)
 
@@ -95,7 +105,7 @@ function compile_tt_cosim() {
   cmake -S "${nocsim}" -B "${TT_COSIM_DIR:?}"/tt-nocsim -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_PREFIX_PATH="${prefix}" -DCMAKE_CXX_COMPILER="${cxx}" \
     -DTT_NOCSIM_ENABLE_SPARTA=ON -DSPARTA_BASE="${sparta}" -DTTSIM_SRC_DIR="${ttsim}"/src -DTT_NOCSIM_BUILD_TESTS=OFF \
-    -DTT_NOCSIM_ENABLE_DRAMSYS=OFF
+    -DTT_NOCSIM_ENABLE_DRAMSYS=OFF "${hub[@]}"
   cmake --build "${TT_COSIM_DIR:?}"/tt-nocsim --target tt_nocsim_ttsim_fabric -j "${NUM_THREADS:?}"
   echo "tt-cosim: ${ttsim}/src/_out/tzr_c32_cosim/libttsim.so"
   echo "tt-cosim: ${TT_COSIM_DIR:?}/tt-nocsim/libtt_nocsim_ttsim_fabric.so"
