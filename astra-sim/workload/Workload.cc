@@ -421,7 +421,11 @@ void Workload::issue_comp(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
         if (!op.empty()) {
             WorkloadLayerHandlerData* wlhd = new WorkloadLayerHandlerData;
             wlhd->node_id = node->id();
-            const uint64_t runtime = this->sys->tt_cosim->get_runtime_ns(op);
+            uint64_t clocks = 0;
+            const uint64_t runtime =
+                this->sys->tt_cosim->get_runtime_ns(op, &clocks);
+            this->sys->tt_cosim->record(sys->id, node->id(), node->name(), op,
+                                        Sys::boostedTick(), runtime, clocks);
             hw_resource->tics_gpu_ops += runtime;
             sys->register_event(this, EventType::General, wlhd, runtime);
             LoggerFactory::get_logger("workload")

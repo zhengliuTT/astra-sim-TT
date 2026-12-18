@@ -15,5 +15,6 @@
     "tt-cosim-enabled": 1,
     "tt-cosim-aiclk-mhz": 1550,
     "tt-cosim-nocclk-mhz": 1500,
-    "tt-cosim-fabric": "bank"
+    "tt-cosim-fabric": "bank",
+    "tt-cosim-timeline": "tt_cosim_timeline.csv"
 }

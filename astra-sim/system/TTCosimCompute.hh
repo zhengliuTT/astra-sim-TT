@@ -7,6 +7,7 @@ LICENSE file in the root directory of this source tree.
 #define __TT_COSIM_COMPUTE_HH__
 
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,8 @@ namespace AstraSim {
  *                    $NOCSIM_PREFIX, else $CONDA_PREFIX)
  *   "tt-cosim-cache": on-disk cache (build/astra_htsim/build_tt_cosim/
  *                    op_cache.csv under the root)
+ *   "tt-cosim-timeline": per-op timeline CSV, one line per priced node of
+ *                    every rank (default: none)
  */
 class TTCosimCompute {
   public:
@@ -53,6 +56,7 @@ class TTCosimCompute {
         std::string root;
         std::string nocsim_prefix;
         std::string cache;
+        std::string timeline;
     };
 
     explicit TTCosimCompute(const Config& config);
@@ -63,7 +67,13 @@ class TTCosimCompute {
     static std::string op_args(const Node& node);
 
     // The op's runtime in nanoseconds at the configured AICLK.
-    uint64_t get_runtime_ns(const std::string& op_args);
+    uint64_t get_runtime_ns(const std::string& op_args,
+                            uint64_t* clocks = nullptr);
+
+    // A timeline line for a node priced at start_ns, if a timeline is set.
+    void record(int rank, uint64_t node_id, const std::string& name,
+                const std::string& op_args, uint64_t start_ns,
+                uint64_t runtime_ns, uint64_t clocks);
 
     uint32_t aiclk_mhz() const {
         return config_.aiclk_mhz;
@@ -81,6 +91,7 @@ class TTCosimCompute {
     size_t runs_ = 0;
     static std::unordered_map<std::string, uint64_t> clocks_;
     static bool cache_loaded_;
+    static std::unordered_map<std::string, std::FILE*> timelines_;
 };
 
 template <typename Node>

@@ -17,6 +17,7 @@ namespace AstraSim {
 
 std::unordered_map<std::string, uint64_t> TTCosimCompute::clocks_;
 bool TTCosimCompute::cache_loaded_ = false;
+std::unordered_map<std::string, std::FILE*> TTCosimCompute::timelines_;
 
 namespace {
 
@@ -116,7 +117,8 @@ void TTCosimCompute::load_cache() {
     }
 }
 
-uint64_t TTCosimCompute::get_runtime_ns(const std::string& op_args) {
+uint64_t TTCosimCompute::get_runtime_ns(const std::string& op_args,
+                                        uint64_t* clocks_out) {
     const std::string key = op_args + key_suffix_;
     auto it = clocks_.find(key);
     uint64_t clocks;
@@ -129,7 +131,40 @@ uint64_t TTCosimCompute::get_runtime_ns(const std::string& op_args) {
         std::ofstream out(config_.cache, std::ios::app);
         out << key << "," << clocks << "\n";
     }
+    if (clocks_out != nullptr) {
+        *clocks_out = clocks;
+    }
     return (clocks * 1000 + config_.aiclk_mhz - 1) / config_.aiclk_mhz;
+}
+
+void TTCosimCompute::record(int rank, uint64_t node_id, const std::string& name,
+                            const std::string& op_args, uint64_t start_ns,
+                            uint64_t runtime_ns, uint64_t clocks) {
+    if (config_.timeline.empty()) {
+        return;
+    }
+    std::FILE*& f = timelines_[config_.timeline];
+    if (f == nullptr) {
+        f = std::fopen(config_.timeline.c_str(), "w");
+        if (f == nullptr) {
+            throw std::runtime_error("tt-cosim: cannot write " +
+                                     config_.timeline);
+        }
+        std::fprintf(f, "rank,node_id,name,op,start_ns,end_ns,runtime_ns,"
+                        "clocks,aiclk_mhz,fabric\n");
+    }
+    std::string quoted = "\"";
+    for (char c : name) {
+        quoted += (c == '"') ? std::string("\"\"") : std::string(1, c);
+    }
+    quoted += "\"";
+    std::fprintf(f, "%d,%llu,%s,%s,%llu,%llu,%llu,%llu,%u,%s\n", rank,
+                 static_cast<unsigned long long>(node_id), quoted.c_str(),
+                 op_args.c_str(), static_cast<unsigned long long>(start_ns),
+                 static_cast<unsigned long long>(start_ns + runtime_ns),
+                 static_cast<unsigned long long>(runtime_ns),
+                 static_cast<unsigned long long>(clocks), config_.aiclk_mhz,
+                 config_.fabric.c_str());
 }
 
 uint64_t TTCosimCompute::run(const std::string& op_args) const {
