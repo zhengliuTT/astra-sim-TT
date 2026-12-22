@@ -387,6 +387,10 @@ void Workload::issue_replay(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
     } else {
         hw_resource->tics_gpu_ops += runtime;
     }
+    if (this->sys->tt_cosim != nullptr) {
+        this->sys->tt_cosim->record(sys->id, node->id(), node->name(), "replay",
+                                    Sys::boostedTick(), runtime, {});
+    }
     sys->register_event(this, EventType::General, wlhd, runtime);
 }
 

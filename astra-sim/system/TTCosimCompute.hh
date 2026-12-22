@@ -45,8 +45,8 @@ namespace AstraSim {
  *                    $NOCSIM_PREFIX, else $CONDA_PREFIX)
  *   "tt-cosim-cache": on-disk cache (build/astra_htsim/build_tt_cosim/
  *                    op_cache.csv under the root)
- *   "tt-cosim-timeline": per-op timeline CSV, one line per priced node of
- *                    every rank (default: none)
+ *   "tt-cosim-timeline": per-op timeline CSV, one line per priced or
+ *                    replayed (op "replay") node of every rank (default: none)
  *   "tt-cosim-hbm-hub": Trizor cluster config, relative to the tt-nocsim
  *                    submodule (configs/trizor/cluster/neo_cluster.yaml):
  *                    each tile gets its HBM hub on DRAMSys and an op's B

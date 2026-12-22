@@ -296,6 +296,65 @@ def summary_sheet(wb, summary_rows):
     ws.append(["NoC rows", "tt-nocsim phase drain time and active mean-link utilization."])
 
 
+def step_ops_rows(sc, ops_path, mhz):
+    """Per-op timeline from step_util.py ops.csv (tt-cosim whole-step run)."""
+    rows = []
+    for o in csv.DictReader(open(ops_path)):
+        start, end = number(o["start_ns"]), number(o["end_ns"])
+        dur = end - start
+        k = o["kind"]
+        clocks = max(number(o["clocks"]), 1)
+        busy = number(o["busy"])
+        hbm_b = number(o["hbm_bytes"]) * T.CORES
+        l1_b = number(o["l1_bytes"])
+        fpu = min(100.0, 100 * busy / clocks) if k == "matmul" else 0.0
+        sfpu = min(100.0, 100 * busy / clocks) if k in ("sfpu", "topk") else 0.0
+        mem = k in ("matmul", "dma")
+        dram = min(100.0, 100 * hbm_b / (dur * T.HBM_PEAK / 1e9)) if dur and mem else 0.0
+        l1 = min(100.0, 100 * l1_b / (dur * mhz / 1000 * U.PORT_B_PER_CLK)) if dur else 0.0
+        m = re.match(r"dsv4_l(\d+)_", o["name"])
+        grp = f"layer {m.group(1)}" if m else ""
+        code = op_code(o["name"], "MatMul" if k == "matmul" else o["name"].split("_")[-2] if k == "sfpu" else "")
+        if k == "comm":
+            code = o["name"].replace("dsv4_", "").replace("_", " ").title()[:20]
+        elif k == "dma":
+            code = "Weight DMA"
+        cores = T.CORES if mem else (S.ENGINES if k in ("sfpu", "topk") else 0)
+        rows.append([
+            o["name"], code, "tt-cosim", cores, start, end, dur, sfpu, fpu, 0.0, l1 / 3, dram,
+            dur if k not in ("comm", "dma") else 0, dur if k in ("comm", "dma") else 0, hbm_b if mem else 0, 0, grp,
+        ])
+    rows.sort(key=lambda r: (r[4], r[5], r[0]))
+    return rows
+
+
+def merged_rows(rows):
+    """Timeline rows merged where they overlap (transitively: a group runs from its earliest start to its latest
+    end); utilizations are the members' averaged over the group's duration (util x duration / group duration),
+    durations and bytes summed."""
+    groups = []
+    for r in sorted(rows, key=lambda r: (r[4], r[5])):
+        if groups and r[4] < groups[-1][1]:
+            groups[-1][1] = max(groups[-1][1], r[5])
+            groups[-1][2].append(r)
+        else:
+            groups.append([r[4], r[5], [r]])
+    out = []
+    for i, (start, end, members) in enumerate(groups, 1):
+        dur = end - start
+        avg = lambda c: sum((m[c] or 0) * m[6] for m in members) / dur if dur else 0.0  # noqa: E731
+        names = ", ".join(m[0] for m in members)
+        codes = " + ".join(dict.fromkeys(m[1] for m in members if m[1]))
+        layers = ", ".join(dict.fromkeys(m[16] for m in members if m[16]))
+        out.append([
+            f"group {i} ({len(members)} ops): {names}"[:250], codes[:120], "tt-cosim merged",
+            max(m[3] for m in members), start, end, dur, avg(7), avg(8), avg(9), avg(10), avg(11),
+            sum(m[12] for m in members), sum(m[13] for m in members), sum(m[14] for m in members),
+            sum(m[15] for m in members), layers,
+        ])
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
@@ -303,6 +362,10 @@ def main():
     parser.add_argument("--template", type=Path)
     parser.add_argument("--util", type=Path,
                         default=T.RES / "cosim_stage5" / "state_util" / "state_table_no_prefetch.csv")
+    parser.add_argument("--step-dir", type=Path,
+                        help="step_util.py output dir: per-tab ops.csv replaces analytic timelines")
+    parser.add_argument("--merged", action="store_true",
+                        help="add a '<tab> merged' sheet after each timeline: overlapping ops as one group")
     args = parser.parse_args()
 
     noc = S.load_noc(args.noc)
@@ -313,13 +376,26 @@ def main():
     wb = Workbook()
     summary = []
     for index, sc in enumerate(SCENARIOS, 1):
-        rows = (decode_rows(sc, noc, noc_bytes, kc, cpc) if sc["kind"] == "decode"
-                else prefill_rows(sc, noc, noc_bytes, kc, cpc))
+        if args.step_dir:
+            ops_path = args.step_dir / sc["tab"].replace(" ", "_") / "ops.csv"
+            if not ops_path.exists():
+                raise RuntimeError(f"missing {ops_path}")
+            rows = step_ops_rows(sc, ops_path, sc["mhz"])
+        elif sc["kind"] == "decode":
+            rows = decode_rows(sc, noc, noc_bytes, kc, cpc)
+        else:
+            rows = prefill_rows(sc, noc, noc_bytes, kc, cpc)
         ws = wb.create_sheet(sc["tab"])
         ws.append(HEADERS)
         for row in rows:
             ws.append(row)
         style_sheet(ws, f"Timeline{index}")
+        if args.merged:
+            wm = wb.create_sheet(f"{sc['tab']} merged")
+            wm.append(HEADERS)
+            for row in merged_rows(rows):
+                wm.append(row)
+            style_sheet(wm, f"Merged{index}")
         match = next((r for (state, point), r in util_rows.items()
                       if state == sc["state"] and (point == sc["scenario"] or
                       ("EP192" in point and "EP192" in sc["scenario"] and
@@ -334,12 +410,13 @@ def main():
         ])
     summary_sheet(wb, summary)
     wb.remove(wb["Sheet"]) if "Sheet" in wb.sheetnames else None
-    wb._sheets = [wb["Summary"]] + [wb[sc["tab"]] for sc in SCENARIOS]
+    tabs = [t for sc in SCENARIOS for t in ([sc["tab"], f"{sc['tab']} merged"] if args.merged else [sc["tab"]])]
+    wb._sheets = [wb["Summary"]] + [wb[t] for t in tabs]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     wb.save(args.out)
 
     check = load_workbook(args.out, read_only=False, data_only=False)
-    if check.sheetnames != ["Summary"] + [sc["tab"] for sc in SCENARIOS]:
+    if check.sheetnames != ["Summary"] + tabs:
         raise RuntimeError("workbook tab verification failed")
     for sc in SCENARIOS:
         ws = check[sc["tab"]]
