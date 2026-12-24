@@ -296,7 +296,16 @@ def summary_sheet(wb, summary_rows):
     ws.append(["NoC rows", "tt-nocsim phase drain time and active mean-link utilization."])
 
 
-def step_ops_rows(sc, ops_path, mhz):
+def step_comm_noc(name, dur, noc_key, noc, noc_bytes):
+    """(NoC util %, bytes) of a replayed communication op: its phase's tt-nocsim link flits over the op's own duration
+    (decode's is longer than the phase's drain), so that the rows add up to the summary's NoC %."""
+    m = re.match(r"dsv4_(?:l\d+_)?(\w+)$", name)
+    phase = S.COMM.get(m.group(1)) if m else None
+    row = noc_row(name, 0.0, phase, noc_key, noc, noc_bytes) if phase and dur > 0 else None
+    return (min(100.0, row[9] * row[6] / dur), row[15]) if row else (0.0, 0.0)
+
+
+def step_ops_rows(sc, ops_path, mhz, noc, noc_bytes):
     """Per-op timeline from step_util.py ops.csv (tt-cosim whole-step run)."""
     rows = []
     for o in csv.DictReader(open(ops_path)):
@@ -320,9 +329,10 @@ def step_ops_rows(sc, ops_path, mhz):
         elif k == "dma":
             code = "Weight DMA"
         cores = T.CORES if mem else (S.ENGINES if k in ("sfpu", "topk") else 0)
+        noc_util, comm_b = step_comm_noc(o["name"], dur, sc["noc"], noc, noc_bytes) if k == "comm" else (0.0, 0.0)
         rows.append([
-            o["name"], code, "tt-cosim", cores, start, end, dur, sfpu, fpu, 0.0, l1 / 3, dram,
-            dur if k not in ("comm", "dma") else 0, dur if k in ("comm", "dma") else 0, hbm_b if mem else 0, 0, grp,
+            o["name"], code, "tt-cosim", cores, start, end, dur, sfpu, fpu, noc_util, l1 / 3, dram,
+            dur if k not in ("comm", "dma") else 0, dur if k in ("comm", "dma") else 0, hbm_b if mem else 0, comm_b, grp,
         ])
     rows.sort(key=lambda r: (r[4], r[5], r[0]))
     return rows
@@ -380,7 +390,7 @@ def main():
             ops_path = args.step_dir / sc["tab"].replace(" ", "_") / "ops.csv"
             if not ops_path.exists():
                 raise RuntimeError(f"missing {ops_path}")
-            rows = step_ops_rows(sc, ops_path, sc["mhz"])
+            rows = step_ops_rows(sc, ops_path, sc["mhz"], noc, noc_bytes)
         elif sc["kind"] == "decode":
             rows = decode_rows(sc, noc, noc_bytes, kc, cpc)
         else:
